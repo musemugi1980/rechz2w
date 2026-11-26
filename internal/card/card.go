@@ -1,0 +1,387 @@
+// Copyright (c) 2026 musemugi1980
+// SPDX-License-Identifier: MIT
+//
+// このファイルは新規のコードである。手順と値は、maimainoue/px4_drv の
+// docs/devices/hz2w.md（「カードインターフェース (ASIE5606B)」）と、
+// IODATA_GV-MVP-HZ2W_HDTV_BDA.sys（v1.07.01.36）の静的解析
+// （~/workspace/hz2w-bda-analysis/UNLOCK_ANALYSIS.md）による。
+// T=1 のフレームの形は ISO 7816-3 による。
+
+// Package card は ASIE5606B（GV-MVP/HZ2W の B-CAS カードの IC）の
+// T=1 カード操作を扱う。1 系統目（0x4a）のみが B-CAS スロットに
+// つながっているとみられる。2 系統目（0x4c）は版は読めるが、
+// カードの検出も電源も得られない。
+package card
+
+import (
+	"fmt"
+	"io"
+	"time"
+
+	"rechz2w/internal/asv5211"
+)
+
+// ASIE5606 のレジスタ
+const (
+	regCtrl     = 0x00 // 制御
+	regLen      = 0x02 // 命令のフレーム長（送信時）
+	regRespLen  = 0x03 // 応答の長さ
+	regStatus   = 0x04 // カードの有無と電源
+	regTSMode   = 0x05 // TS の暗号の方式
+	regIdentity = 0x09 // 版
+	regBuffer   = 0x40 // カードのバッファ（0x40〜0x7f が 1 ページ）
+	regPage     = 0x3a // バッファのページ切り替え
+	reg38       = 0x38 // 命令の送信で 0 にする
+	reg39       = 0x39 // ポーリングで読む
+	reg80       = 0x80 // 閉じるときに 0 にする
+	reg01       = 0x01 // 命令の送信で 0x01（平文で書く）
+)
+
+// Card は ASIE5606 の 1 系統。
+type Card struct {
+	bridge *asv5211.Bridge
+	// Addr は ASIE5606 の I2C アドレス（1 系統目 0x4a、2 系統目 0x4c）。
+	Addr byte
+	// ResetMask はリセットの GPIO の mask（1 系統目 0x11、2 系統目 0x80）。
+	ResetMask byte
+
+	// Sleep は待つ関数（試験で差し替える）。
+	Sleep func(time.Duration)
+	// Log に書く先があれば、経過を書く。
+	Log io.Writer
+}
+
+// New は Card を作る。
+func New(bridge *asv5211.Bridge, addr, resetMask byte) *Card {
+	return &Card{bridge: bridge, Addr: addr, ResetMask: resetMask, Log: io.Discard}
+}
+
+func (c *Card) sleep(d time.Duration) {
+	if c.Sleep != nil {
+		c.Sleep(d)
+		return
+	}
+	time.Sleep(d)
+}
+
+// BitReverse は 1 バイトのビット順を反転する（LSB 先頭と MSB 先頭の変換）。
+// ASIE5606 のバッファには、ビット順が反転したバイトが入る。
+func BitReverse(b byte) byte {
+	b = (b&0x55)<<1 | (b&0xaa)>>1
+	b = (b&0x33)<<2 | (b&0xcc)>>2
+	b = (b&0x0f)<<4 | (b&0xf0)>>4
+	return b
+}
+
+// BitReverseBytes は各バイトのビット順を反転する。
+func BitReverseBytes(in []byte) []byte {
+	out := make([]byte, len(in))
+	for i, b := range in {
+		out[i] = BitReverse(b)
+	}
+	return out
+}
+
+func (c *Card) regRead(reg uint8) (uint8, error) {
+	v, _, err := c.bridge.RegRead(c.Addr, reg)
+	return v, err
+}
+
+func (c *Card) regWrite(reg, value uint8) error {
+	return c.bridge.RegWrite(c.Addr, reg, value)
+}
+
+func (c *Card) guardedWrite(reg uint8, data []byte) error {
+	return c.bridge.GuardedWrite(c.Addr, reg, data)
+}
+
+func (c *Card) guardedRead(reg uint8) (uint8, error) {
+	return c.bridge.GuardedRead(c.Addr, reg)
+}
+
+// Detect はカードがあるかを返す。レジスタ 0x04 が 0x01（カードあり、電源 off）ならある。
+func (c *Card) Detect() (bool, error) {
+	v, err := c.regRead(regStatus)
+	if err != nil {
+		return false, err
+	}
+	return v&0x01 != 0, nil
+}
+
+// ResetPulse は ASIE5606 のリセットのパルスを出し、要求 0x23 と 0x21 を送る。
+// 電源の入れ直しのときに使う。
+func (c *Card) ResetPulse() error {
+	for _, step := range []struct {
+		value uint8
+		wait  time.Duration
+	}{
+		{0xff, 25 * time.Millisecond},
+		{0x00, 25 * time.Millisecond},
+		{0xff, 50 * time.Millisecond},
+	} {
+		if err := c.bridge.GPIO(c.ResetMask, step.value); err != nil {
+			return fmt.Errorf("ASIE5606 のリセットのパルス: %w", err)
+		}
+		c.sleep(step.wait)
+	}
+	if _, err := c.bridge.Send(asv5211.ReqReq23, uint16(c.Addr), 0, 1); err != nil {
+		return fmt.Errorf("要求 0x23: %w", err)
+	}
+	if _, err := c.bridge.Send(asv5211.ReqReq21, 0x0100, 0, 1); err != nil {
+		return fmt.Errorf("要求 0x21: %w", err)
+	}
+	return nil
+}
+
+// PowerOn はカードの電源を入れ、ATR を返す。
+// 手順（hz2w.md「カードインターフェース」）：
+//  1. 主 GPIO を mask 0xd5 で 0x00、続けて 0xff にする。リセットのパルスを出す。
+//     要求 0x23（値 0x004a）・0x21（値 0x0100）を送る。
+//  2. レジスタ 0x05 = 0xa0、0x04 = 0x00、0x00 = 0x00 を書き、約 100 ms 待って
+//     0x04 を読む（0x01、カードあり）。
+//  3. GPIO を値 0xff、mask 0x01 で書く。0x00 = 0x08、0x04 = 0x80 を書き、
+//     約 200 ms 待つ。0x00 = 0x09 を書き、約 60 ms 待つ。
+//  4. レジスタ 0x39・0x03・0x04 をポーリングする。0x04 が 0x81 になり、
+//     0x03 に応答の長さ（ATR は 0x0d）が入る。
+//  5. レジスタ 0x40 から 13 バイトを読み、ビットを反転すると ATR になる。
+func (c *Card) PowerOn() ([]byte, error) {
+	// 1. GPIO とリセット。
+	if err := c.bridge.GPIO(0xd5, 0x00); err != nil {
+		return nil, fmt.Errorf("GPIO（mask 0xd5、値 0x00）: %w", err)
+	}
+	if err := c.bridge.GPIO(0xd5, 0xff); err != nil {
+		return nil, fmt.Errorf("GPIO（mask 0xd5、値 0xff）: %w", err)
+	}
+	if err := c.ResetPulse(); err != nil {
+		return nil, err
+	}
+	// 2. 電源投入までの書き込みは、通常の書き込み（0x03）を使う。
+	if err := c.regWrite(regTSMode, 0xa0); err != nil {
+		return nil, fmt.Errorf("レジスタ 0x05: %w", err)
+	}
+	if err := c.regWrite(regStatus, 0x00); err != nil {
+		return nil, fmt.Errorf("レジスタ 0x04: %w", err)
+	}
+	if err := c.regWrite(regCtrl, 0x00); err != nil {
+		return nil, fmt.Errorf("レジスタ 0x00: %w", err)
+	}
+	c.sleep(100 * time.Millisecond)
+	v, err := c.regRead(regStatus)
+	if err != nil {
+		return nil, fmt.Errorf("レジスタ 0x04 の読み出し: %w", err)
+	}
+	if v != 0x01 {
+		return nil, fmt.Errorf("カードが検出できない（レジスタ 0x04 は %#02x；0x01 が要る）", v)
+	}
+	// 3. 電源を入れる。
+	if err := c.bridge.GPIO(0x01, 0xff); err != nil {
+		return nil, fmt.Errorf("GPIO（mask 0x01、値 0xff）: %w", err)
+	}
+	if err := c.regWrite(regCtrl, 0x08); err != nil {
+		return nil, fmt.Errorf("レジスタ 0x00 = 0x08: %w", err)
+	}
+	if err := c.regWrite(regStatus, 0x80); err != nil {
+		return nil, fmt.Errorf("レジスタ 0x04 = 0x80: %w", err)
+	}
+	c.sleep(200 * time.Millisecond)
+	if err := c.regWrite(regCtrl, 0x09); err != nil {
+		return nil, fmt.Errorf("レジスタ 0x00 = 0x09: %w", err)
+	}
+	c.sleep(60 * time.Millisecond)
+	// 4. ATR の長さが入るまでポーリングする。
+	atrLen, err := c.waitResponseLength(2 * time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("ATR の待ち: %w", err)
+	}
+	// 5. ATR を読む。バッファの読み出しはガード付き。
+	atr, err := c.readBuffer(atrLen)
+	if err != nil {
+		return nil, fmt.Errorf("ATR の読み出し: %w", err)
+	}
+	return atr, nil
+}
+
+// waitResponseLength は、レジスタ 0x04 が 0x81（カードあり、電源 on）に
+// なってから、レジスタ 0x03（応答の長さ）が 0 になるまで待つ。
+// 電源投入の直後は 0x03 が 0x01、中間の値、ATR の長さの順に増えるため、
+// 長さが安定しているだけでは完成を判定できない。ここでは 0x04 が 0x81 で
+// 0x03 が 0 ではなく、続けて読んだ 0x03 が同じ値のときに長さとみなす。
+func (c *Card) waitResponseLength(timeout time.Duration) (int, error) {
+	deadline := time.Now().Add(timeout)
+	var last int = -1
+	for {
+		v04, err := c.regRead(regStatus)
+		if err != nil {
+			return 0, err
+		}
+		if v04 == 0x81 {
+			v03, err := c.regRead(regRespLen)
+			if err != nil {
+				return 0, err
+			}
+			if v03 != 0 && int(v03) == last {
+				return int(v03), nil
+			}
+			last = int(v03)
+		}
+		if time.Now().After(deadline) {
+			return 0, fmt.Errorf("応答の長さが決まらない（最後の 0x04 は %#02x、0x03 は %d）", v04, last)
+		}
+		c.sleep(50 * time.Millisecond)
+	}
+}
+
+// readBuffer はレジスタ 0x40 から n バイトを、ページを切り替えながら読む。
+// 64 バイトが 1 ページで、レジスタ 0x3a で切り替える（0 が先頭、1 が次の 64 バイト）。
+// 読み出しはガード付きで、読んだ値は 1 バイトごとにビットを反転する。
+func (c *Card) readBuffer(n int) ([]byte, error) {
+	out := make([]byte, 0, n)
+	page := -1
+	for i := 0; i < n; i++ {
+		p := i / 64
+		if p != page {
+			if err := c.guardedWrite(regPage, []byte{byte(p)}); err != nil {
+				return nil, fmt.Errorf("バッファのページ切り替え（%d）: %w", p, err)
+			}
+			page = p
+		}
+		v, err := c.guardedRead(regBuffer + byte(i%64))
+		if err != nil {
+			return nil, fmt.Errorf("バッファの読み出し（%d バイト目）: %w", i, err)
+		}
+		out = append(out, BitReverse(v))
+	}
+	return out, nil
+}
+
+// writeBuffer は data をレジスタ 0x40 から、ページを切り替えながら書く。
+// 書く値は 1 バイトごとにビットを反転する。書き込みはガード付き。
+func (c *Card) writeBuffer(data []byte) error {
+	page := -1
+	for i, b := range data {
+		p := i / 64
+		if p != page {
+			if err := c.guardedWrite(regPage, []byte{byte(p)}); err != nil {
+				return fmt.Errorf("バッファのページ切り替え（%d）: %w", p, err)
+			}
+			page = p
+		}
+		if err := c.guardedWrite(regBuffer+byte(i%64), []byte{BitReverse(b)}); err != nil {
+			return fmt.Errorf("バッファの書き込み（%d バイト目）: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// BuildT1Frame は T=1 のブロック（NAD、PCB、LEN、INF、EDC）を作る。
+// EDC は LRC で、NAD から INF までの XOR。
+func BuildT1Frame(nad, pcb byte, inf []byte) []byte {
+	frame := make([]byte, 0, len(inf)+4)
+	frame = append(frame, nad, pcb, byte(len(inf)))
+	frame = append(frame, inf...)
+	lrc := byte(0)
+	for _, b := range frame {
+		lrc ^= b
+	}
+	return append(frame, lrc)
+}
+
+// ValidateT1Frame は T=1 のブロックの LRC が合うかを確かめる。
+func ValidateT1Frame(frame []byte) bool {
+	if len(frame) < 4 {
+		return false
+	}
+	if int(frame[2])+4 != len(frame) {
+		return false
+	}
+	lrc := byte(0)
+	for _, b := range frame[:len(frame)-1] {
+		lrc ^= b
+	}
+	return lrc == frame[len(frame)-1]
+}
+
+// Exchange は T=1 のブロックを 1 つ送り、応答のブロックを返す。
+// 手順（hz2w.md）：0x00 = 0x0c、0x01 = 0x01、0x02 = フレーム長、
+// 0x38 = 0、0x3a = 0、0x40 からフレーム（ビットを反転して書く）、
+// 最後に 0x00 = 0x0a。0x01 = 0x01 だけは通常の書き込みで、ほかはガード付き。
+func (c *Card) Exchange(frame []byte) ([]byte, error) {
+	if len(frame) > 128 {
+		return nil, fmt.Errorf("T=1 のブロックは 128 バイトまで（%d バイト）", len(frame))
+	}
+	if err := c.guardedWrite(regCtrl, []byte{0x0c}); err != nil {
+		return nil, fmt.Errorf("レジスタ 0x00 = 0x0c: %w", err)
+	}
+	// 0x01 = 0x01 だけは通常の書き込み。
+	if err := c.regWrite(reg01, 0x01); err != nil {
+		return nil, fmt.Errorf("レジスタ 0x01 = 0x01: %w", err)
+	}
+	if err := c.guardedWrite(regLen, []byte{byte(len(frame))}); err != nil {
+		return nil, fmt.Errorf("レジスタ 0x02: %w", err)
+	}
+	if err := c.guardedWrite(reg38, []byte{0x00}); err != nil {
+		return nil, fmt.Errorf("レジスタ 0x38: %w", err)
+	}
+	if err := c.guardedWrite(regPage, []byte{0x00}); err != nil {
+		return nil, fmt.Errorf("レジスタ 0x3a: %w", err)
+	}
+	if err := c.writeBuffer(frame); err != nil {
+		return nil, err
+	}
+	if err := c.guardedWrite(regCtrl, []byte{0x0a}); err != nil {
+		return nil, fmt.Errorf("レジスタ 0x00 = 0x0a: %w", err)
+	}
+	// 応答の長さが入るまで、ベンダーの待ち（約 100〜150 ms）を入れてから読む。
+	c.sleep(120 * time.Millisecond)
+	respLen, err := c.waitResponseLength(5 * time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("応答の待ち: %w", err)
+	}
+	resp, err := c.readBuffer(respLen)
+	if err != nil {
+		return nil, fmt.Errorf("応答の読み出し: %w", err)
+	}
+	if !ValidateT1Frame(resp) {
+		return resp, fmt.Errorf("応答の LRC が合わない（% x）", resp)
+	}
+	return resp, nil
+}
+
+// IFSRequest は T=1 の S ブロック（IFS の要求、INF = FE）を送る。
+func (c *Card) IFSRequest() ([]byte, error) {
+	return c.Exchange(BuildT1Frame(0x00, 0xc1, []byte{0xfe}))
+}
+
+// CardInfo はカード情報の問い合わせ（I ブロック、INF = 90 32 00 00 00）を送る。
+func (c *Card) CardInfo() ([]byte, error) {
+	return c.Exchange(BuildT1Frame(0x00, 0x00, []byte{0x90, 0x32, 0x00, 0x00, 0x00}))
+}
+
+// PowerCycle は、電源を入れ直しても ATR が正しく受け取れないときの手順。
+// リセットのパルス、要求 0x23、要求 0x21 を送り直してから、もう一度 PowerOn する。
+func (c *Card) PowerCycle() ([]byte, error) {
+	if err := c.ResetPulse(); err != nil {
+		return nil, err
+	}
+	return c.PowerOn()
+}
+
+// Close はカードを閉じる。最後に 0x00 = 0x0c（ガード付き）を書き、
+// 約 100 ms 待って、通常の書き込みで 0x80 = 0x00、0x04 = 0x00、0x00 = 0x00 を順に書く。
+// レジスタ 0x04 が 0x01（カードあり、電源 off）に戻る。
+func (c *Card) Close() error {
+	if err := c.guardedWrite(regCtrl, []byte{0x0c}); err != nil {
+		return fmt.Errorf("レジスタ 0x00 = 0x0c: %w", err)
+	}
+	c.sleep(100 * time.Millisecond)
+	if err := c.regWrite(reg80, 0x00); err != nil {
+		return fmt.Errorf("レジスタ 0x80: %w", err)
+	}
+	if err := c.regWrite(regStatus, 0x00); err != nil {
+		return fmt.Errorf("レジスタ 0x04: %w", err)
+	}
+	if err := c.regWrite(regCtrl, 0x00); err != nil {
+		return fmt.Errorf("レジスタ 0x00: %w", err)
+	}
+	return nil
+}

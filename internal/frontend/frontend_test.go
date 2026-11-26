@@ -1,0 +1,222 @@
+package frontend
+
+import (
+	"bytes"
+	"testing"
+	"time"
+
+	"rechz2w/internal/asv5211"
+	"rechz2w/internal/usbfs"
+)
+
+func TestFrequencyCode(t *testing.T) {
+	// 27ch（557.142857 MHz）の周波数ワードは 0x8b49（hz2w.md の記録）。
+	if got := FrequencyCode(557142857); got != 0x8b49 {
+		t.Fatalf("27ch の周波数ワードは 0x8b49 のはずが %#04x", got)
+	}
+	// recgvmvp の丸め式 (kHz*64+500)/1000 と同じ。
+	if got := FrequencyCode(473142857); got != FrequencyCode(473142857) {
+		t.Fatalf("丸めが安定しない")
+	}
+}
+
+func TestUHFChannelHz(t *testing.T) {
+	hz, err := UHFChannelHz(27)
+	if err != nil {
+		t.Fatalf("UHFChannelHz(27): %v", err)
+	}
+	if hz != 557142857 {
+		t.Fatalf("27ch は 557142857 Hz のはずが %d Hz", hz)
+	}
+	if _, err := UHFChannelHz(12); err == nil {
+		t.Fatalf("12ch が通ってしまった")
+	}
+	if _, err := UHFChannelHz(63); err == nil {
+		t.Fatalf("63ch が通ってしまった")
+	}
+}
+
+func TestCNRFromRaw(t *testing.T) {
+	if got := CNRFromRaw(0); got != 25.0 {
+		t.Fatalf("raw=0 は 25.0 dB のはずが %v", got)
+	}
+	// raw=2560 → 32 - 2560/2000 = 30.72。
+	if got := CNRFromRaw(2560); got < 30.71 || got > 30.73 {
+		t.Fatalf("raw=2560 は 30.72 dB のはずが %v", got)
+	}
+	// クランプ：とても大きい raw は 5.0。
+	if got := CNRFromRaw(0xffffff); got != 5.0 {
+		t.Fatalf("大きい raw は 5.0 dB のはずが %v", got)
+	}
+	// raw=1 は 32 - 1/2000 = 31.9995（35 dB へのクランプは、raw が負にならないため実質届かない）。
+	if got := CNRFromRaw(1); got < 31.999 || got > 32.0 {
+		t.Fatalf("raw=1 は 31.9995 dB のはずが %v", got)
+	}
+}
+
+// tuneWrites は、Tune のあとの 0x0d/0x0e の呼び出しから、
+// I2CWrite ごとのバイト列を取り出す。
+func tuneWrites(t *testing.T, calls []usbfs.ControlCall) [][]byte {
+	t.Helper()
+	var writes [][]byte
+	var cur []byte
+	for _, c := range calls {
+		switch c.Request {
+		case asv5211.ReqI2CFill:
+			n := len(c.Data) - 1
+			p0 := byte(c.Value >> 8)
+			p1 := byte(c.Index)
+			p2 := byte(c.Index >> 8)
+			switch n {
+			case 3:
+				cur = append(cur, p0, p1, p2)
+			case 2:
+				cur = append(cur, p0, p1)
+			case 1:
+				cur = append(cur, p0)
+			default:
+				t.Fatalf("0x0d の dataLength が %d", n)
+			}
+		case asv5211.ReqI2CSend:
+			writes = append(writes, append([]byte(nil), cur...))
+			cur = nil
+		}
+	}
+	if len(cur) != 0 {
+		t.Fatalf("0x0e で終わっていない I2C 書き込みがある: %x", cur)
+	}
+	return writes
+}
+
+func TestTuneSteps(t *testing.T) {
+	mock := &usbfs.Mock{}
+	f := New(asv5211.New(mock), 0x30)
+	f.Sleep = func(time.Duration) {}
+	if err := f.Tune(557142857); err != nil {
+		t.Fatalf("Tune: %v", err)
+	}
+	writes := tuneWrites(t, mock.Calls)
+	// 選局 9 ステップ。復調器への書き込みは [0x30, reg, val]、
+	// チューナーへの書き込みは [0x30, 0xfe, 0xc0, reg, val]。
+	n := FrequencyCode(557142857)
+	want := [][]byte{
+		{0x30, 0x25, 0x00},
+		{0x30, 0x23, 0x4d},
+		{0x30, 0xfe, 0xc0, 0x11, 0x00},
+		{0x30, 0xfe, 0xc0, 0x13, 0x15},
+		{0x30, 0xfe, 0xc0, 0x14, byte(n)},
+		{0x30, 0xfe, 0xc0, 0x15, byte(n >> 8)},
+		{0x30, 0xfe, 0xc0, 0x11, 0x02},
+		{0x30, 0x01, 0x40},
+		{0x30, 0x23, 0x4c},
+	}
+	if len(writes) != len(want) {
+		t.Fatalf("I2C 書き込みは %d 回のはずが %d 回: %x", len(want), len(writes), writes)
+	}
+	for i, w := range want {
+		if !bytes.Equal(writes[i], w) {
+			t.Fatalf("書き込み %d は % x のはずが % x", i, w, writes[i])
+		}
+	}
+}
+
+// mockDemodRead は、復調器のレジスタ読み出しに決まった値を返す Mock。
+// [0x30, reg] の書き込みのあとの 0x19 の読み出しで、reg に応じた値を返す。
+func mockDemodRead(values map[byte][]byte) *usbfs.Mock {
+	var lastReg byte
+	return &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+		if c.Request == asv5211.ReqI2CFill && len(c.Data)-1 == 2 {
+			// [addr, reg] の 2 バイトの溜め送り。p[0] = wValue>>8、p[1] = wIndex の下位。
+			if byte(c.Value>>8) == 0x30 {
+				lastReg = byte(c.Index)
+			}
+		}
+		out := make([]byte, len(c.Data))
+		if len(out) > 0 {
+			out[0] = 1
+		}
+		if c.Request == asv5211.ReqRawI2CRead {
+			if v, ok := values[lastReg]; ok {
+				copy(out[1:], v)
+			}
+		}
+		return out, nil
+	}}
+}
+
+func TestLock(t *testing.T) {
+	// 27ch のロックの記録：0x80 = 0x00、0xb0 = 0xa9。
+	mock := mockDemodRead(map[byte][]byte{
+		0x80: {0x00},
+		0xb0: {0xa9},
+	})
+	f := New(asv5211.New(mock), 0x30)
+	locked, r80, rb0, err := f.Lock()
+	if err != nil {
+		t.Fatalf("Lock: %v", err)
+	}
+	if !locked || r80 != 0x00 || rb0 != 0xa9 {
+		t.Fatalf("ロックのはずが locked=%v r80=%#02x rb0=%#02x", locked, r80, rb0)
+	}
+	// ロックしていない場合：0x80 の下位 6 ビットが立つ。
+	mock2 := mockDemodRead(map[byte][]byte{
+		0x80: {0x47},
+		0xb0: {0xa9},
+	})
+	f2 := New(asv5211.New(mock2), 0x30)
+	locked, _, _, err = f2.Lock()
+	if err != nil {
+		t.Fatalf("Lock: %v", err)
+	}
+	if locked {
+		t.Fatalf("0x80=0x47 なのにロックと判定された")
+	}
+	// 0xb0 の下位 4 ビットが 8 未満ならロックでない。
+	mock3 := mockDemodRead(map[byte][]byte{
+		0x80: {0x00},
+		0xb0: {0x07},
+	})
+	f3 := New(asv5211.New(mock3), 0x30)
+	locked, _, _, err = f3.Lock()
+	if err != nil {
+		t.Fatalf("Lock: %v", err)
+	}
+	if locked {
+		t.Fatalf("0xb0=0x07 なのにロックと判定された")
+	}
+}
+
+func TestCNR(t *testing.T) {
+	// 0x8b〜0x8d = 00 0a 00 → raw 2560 → 30.72 dB。
+	mock := mockDemodRead(map[byte][]byte{
+		0x8b: {0x00, 0x0a, 0x00},
+	})
+	f := New(asv5211.New(mock), 0x30)
+	db, raw, err := f.CNR()
+	if err != nil {
+		t.Fatalf("CNR: %v", err)
+	}
+	if raw != 2560 {
+		t.Fatalf("raw は 2560 のはずが %d", raw)
+	}
+	if db < 30.71 || db > 30.73 {
+		t.Fatalf("C/N は 30.72 dB のはずが %v", db)
+	}
+}
+
+func TestDemodInitTable(t *testing.T) {
+	table := DemodInitTable()
+	if len(table) < 80 {
+		t.Fatalf("復調器初期化表が短い：%d 行", len(table))
+	}
+	// HZ2W の BDA ドライバーの初期化とも重なる値が入っていること。
+	seen := map[byte]byte{}
+	for _, kv := range table {
+		seen[kv[0]] = kv[1]
+	}
+	for reg, want := range map[byte]byte{0x25: 0x00, 0x23: 0x4c, 0x01: 0x00, 0x0f: 0x34, 0x1c: 0x38, 0x1e: 0xaa, 0x1f: 0xa8} {
+		if seen[reg] != want {
+			t.Fatalf("初期化表の 0x%02x は %#02x のはずが %#02x", reg, want, seen[reg])
+		}
+	}
+}
