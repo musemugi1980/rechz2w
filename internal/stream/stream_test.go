@@ -2,6 +2,7 @@ package stream
 
 import (
 	"bytes"
+	"io"
 	"testing"
 	"time"
 
@@ -236,5 +237,144 @@ func TestLookupSeed(t *testing.T) {
 	}
 	if !bytes.Equal(a.KeyTail, []byte{0xac, 0x04, 0x90, 0x84, 0x80, 0x04, 0x80, 0xc0}) {
 		t.Fatalf("シード a の鍵（末尾）が違う: % x", a.KeyTail)
+	}
+}
+
+// sequenceSource は TrySeeds の試験用の受信。StartStream が呼ばれるたびに、
+// 次のチャンクの組を流して閉じる。組が尽きたら空のまま閉じる。
+type sequenceSource struct {
+	sets [][]byte
+	n    int
+}
+
+func (s *sequenceSource) StartStream(endpoint uint8, count, size, queue int) (ChunkStream, error) {
+	var chunks [][]byte
+	if s.n < len(s.sets) {
+		chunks = [][]byte{s.sets[s.n]}
+		s.n++
+	}
+	ch := make(chan []byte, len(chunks))
+	for _, c := range chunks {
+		ch <- c
+	}
+	close(ch)
+	return &fakeStream{ch: ch}, nil
+}
+
+func packetOf(fill byte) []byte {
+	p := make([]byte, PacketSize)
+	p[0] = 0x47
+	for i := 1; i < PacketSize; i++ {
+		p[i] = fill
+	}
+	return p
+}
+
+func TestTrySeeds(t *testing.T) {
+	// 0x1a の nonce は固定の値を返す。
+	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+		if c.Request == asv5211.ReqNonce {
+			out := make([]byte, 16)
+			for i := range out {
+				out[i] = byte(i)
+			}
+			return out, nil
+		}
+		out := make([]byte, len(c.Data))
+		if len(out) > 0 {
+			out[0] = 1
+		}
+		return out, nil
+	}}
+	starter := NewStarter(asv5211.New(mock), 0x4a)
+	starter.Reg05 = 0xa0
+	// 1 回目は 0 パケット、2 回目は 2 パケット、3 回目は呼ばれないはず。
+	empty := []byte{0x00, 0x01, 0x02}
+	two := append(packetOf(0x11), packetOf(0x22)...)
+	src := &sequenceSource{sets: [][]byte{empty, two, packetOf(0x33)}}
+	seeds := []Seed{
+		{Name: "calc:table2:1", Seed: [16]byte{0x01}},
+		{Name: "calc:table1:1", Seed: [16]byte{0x02}},
+		{Name: "calc:table2:63", Seed: [16]byte{0x03}},
+	}
+	var log bytes.Buffer
+	winner, results := TrySeeds(starter, src, 0x81, seeds, 5*time.Second, &log)
+	if winner == nil {
+		t.Fatalf("2 個目の候補でパケットが流れたはず")
+	}
+	if winner.Name != "calc:table1:1" {
+		t.Fatalf("勝った候補は calc:table1:1 のはずが %s", winner.Name)
+	}
+	if len(results) != 2 {
+		t.Fatalf("試行は 2 回のはずが %d 回", len(results))
+	}
+	if results[0].Packets != 0 || results[0].Row != "calc:table2:1" {
+		t.Fatalf("1 回目は 0 パケットのはずが %+v", results[0])
+	}
+	if results[1].Packets != 2 || results[1].Row != "calc:table1:1" {
+		t.Fatalf("2 回目は 2 パケットのはずが %+v", results[1])
+	}
+	// 3 回目は試していない（Start は 2 回のはず）。
+	var starts, stops int
+	for _, c := range mock.Calls {
+		if c.Request == asv5211.ReqStreamStart {
+			starts++
+		}
+		if c.Request == asv5211.ReqStreamStop {
+			stops++
+		}
+	}
+	if starts != 2 {
+		t.Fatalf("要求 0x06 は 2 回のはずが %d 回", starts)
+	}
+	if stops != 2 {
+		t.Fatalf("要求 0x07 は 2 回のはずが %d 回", stops)
+	}
+	// 計算シードは平文の 0 書きをしない（ベンダーの解除関数の手順と同じ）。
+	// ガード付き書き込みは候補ごとに 16 回のはず。
+	var guarded int
+	for _, c := range mock.Calls {
+		if c.Request == asv5211.ReqGuardedWrite {
+			guarded++
+		}
+	}
+	if guarded != 32 {
+		t.Fatalf("ガード付き書き込みは 32 回のはずが %d 回", guarded)
+	}
+}
+
+func TestTrySeedsAllZero(t *testing.T) {
+	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+		if c.Request == asv5211.ReqNonce {
+			out := make([]byte, 16)
+			for i := range out {
+				out[i] = byte(i)
+			}
+			return out, nil
+		}
+		out := make([]byte, len(c.Data))
+		if len(out) > 0 {
+			out[0] = 1
+		}
+		return out, nil
+	}}
+	starter := NewStarter(asv5211.New(mock), 0x4a)
+	// どの候補でも 0 パケット（空のチャンク）。
+	src := &sequenceSource{sets: [][]byte{{0x00}, {0x00}, {0x00}}}
+	seeds := []Seed{
+		{Name: "calc:table2:1", Seed: [16]byte{0x01}},
+		{Name: "calc:table1:1", Seed: [16]byte{0x02}},
+	}
+	winner, results := TrySeeds(starter, src, 0x81, seeds, 5*time.Second, io.Discard)
+	if winner != nil {
+		t.Fatalf("どの候補でも流れないはずが、勝者が %s", winner.Name)
+	}
+	if len(results) != 2 {
+		t.Fatalf("試行は 2 回のはずが %d 回", len(results))
+	}
+	for _, r := range results {
+		if r.Packets != 0 || r.Err != nil {
+			t.Fatalf("0 パケット・エラーなしのはずが %+v", r)
+		}
 	}
 }

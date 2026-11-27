@@ -37,6 +37,35 @@
 補足：ASV5211 が reg9 に応答するには、起動時の GPIO（主 0x07 mask 0xfb、
 拡張 0x0d mask 0x02）が先に要る。
 
+## 解除シード計算の組み込み（2026-11-27）
+
+BDA ドライバーの解除シード計算を、Python 試作
+（`~/workspace/hz2w-bda-analysis/seed-calc/hz2w_seed.py`）から
+`internal/seed` に Go へ忠実に移植した。
+計算式は `seed[i] = (digest1[i] + digest2[i] + digest3[i]) & 0xff` で、
+H は AES-128 ベースの独自ハッシュ（mode 0/1）。
+Go 標準ライブラリの crypto/aes の暗号化は使わず、H のアルゴリズムを
+移植している。標準 AES-128 暗号化は、テーブル照合のゲート確認用にだけ
+移植してある（`seed.AES128Encrypt`）。
+乱数キーはシード計算に要らないため、Python の randkey（MSVCRT の LCG 仮定）
+は移植していない。
+`rechz2w seed` は Python の `seed` と同じ出力を出し、プレースホルダ入力での
+突き合わせも済んでいる。`record --seed calc` は 4 候補を table2:1、
+table1:1、table2:63、table1:63 の順に試す（報告書の推論で table2:1 が最有力）。
+
+残る未解決点：
+
+- `--input2` の入手経路。確実なのは USB キャプチャで KSPROPERTY Set Id 9 の
+  32B 入力を読むこと。Get Id 14 の出力が digest2 の入力の候補というのは
+  未確認の推論で、確かめられていない。
+- 計算シードに対する DES 鍵の導出がない。シード→鍵の導出関数
+  （DTV_5606B2_KeyTransfer1/2）がどのコードにも無いため、計算シードでの
+  録画は DES 復号なし（生パケットのまま）である。TS が流れても、
+  スクランブルを外すには別途、鍵の導出か、B-CAS カードでの処理が要る。
+- USB キャプチャによる最終検証が要る。計算シードが本物かどうかは、
+  観測シード（ガード付き書き込み 0x1c で送られる 16 バイト）との比較で
+  しか確かめられない。`record --seed calc` も実機未確認。
+
 ## 設計上の判断
 
 ### USB は usbfs を直接使う

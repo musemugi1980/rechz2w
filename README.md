@@ -20,7 +20,7 @@ recgvmvp（GV-MVP/VZ 用の録画コマンド）の HZ2W 相当を目指した�
 | keepalive と閉じる手順 | 成功。機器は消えず、繰り返し open/close できた |
 | カードの検出・ATR・T=1 | 成功（ATR 3b f0 12 00 ff 91 81 b1 7c 45 1f 03 99、IFS 要求・カード情報も成功） |
 | 選局・ロック・C/N | 成功（修正後。受信できる ch で C/N 表示）。ただしロックが不安定で、同じチャンネルでも 3〜4 割で選局が効かない（0x80=af、0xb0=a0 のまま）。再試行すればロックする。電波か初期化のタイミングかは未切り分け |
-| ストリーム開始（record） | **0 パケット。** シード a/b、reg05 a0/80/20、`--no-des` の 6 通りすべてで TS が 0 パケット。既知のシードを書くだけでは TS が出ない |
+| ストリーム開始（record） | **0 パケット。** シード a/b、reg05 a0/80/20、`--no-des` の 6 通りすべてで TS が 0 パケット。既知のシードを書くだけでは TS が出ない。計算シード（--seed calc）は実機未確認 |
 
 C/N の 25.00 dB は、生値 0 のときの既定値で、実測ではない。
 
@@ -44,6 +44,12 @@ go build ./...
 
 # 録画の試作（10 秒、coax シード）
 ./rechz2w record --channel 27 --out /tmp/test.ts --firmware /path/to/asv5211-firmware.bin
+
+# 計算シードで録画を試す（--input2 は下記の seed の説明を参照）
+./rechz2w record --channel 27 --out /tmp/test.ts --seed calc --input2 <32 hex> --firmware /path/to/asv5211-firmware.bin
+
+# 解除シードの計算だけする（デバイスは要らない）
+./rechz2w seed --input2 <32 hex> --tgt39 <16 hex>
 
 # カード情報
 ./rechz2w card --firmware /path/to/asv5211-firmware.bin
@@ -76,11 +82,21 @@ rechz2w tune --channel N | --freq-mhz F [--skip-demod-init] [--lock-timeout SEC]
 ### record（実験的機能）
 
 ```
-rechz2w record --channel N | --freq-mhz F --out FILE [--seed a|b] [--duration SEC] [--reg05 HEX] [--no-des] [--skip-demod-init]
+rechz2w record --channel N | --freq-mhz F --out FILE [--seed a|b|calc] [--input2 HEX] [--tgt39 HEX|auto] [--trial-sec SEC] [--duration SEC] [--reg05 HEX] [--no-des] [--skip-demod-init]
 ```
 
 - `--seed a`（既定）：coax のシード＋DES 鍵（確信度：中）。
 - `--seed b`：全部 0 のシード＋ whitening・DES 鍵（確信度：低〜中）。
+- `--seed calc`：解除シードをホスト側で計算して試す。`--input2`（必須）と
+  `--tgt39`（省略時はデバイスの GetCusInfo から自動で読む）を指定する。
+  4 候補を table2:1、table1:1、table2:63、table1:63 の順に試し、各候補は
+  `--trial-sec` 秒（既定 5 秒）だけ受信してパケット数を数える。
+  パケットが流れた候補があれば、その候補で `--duration` 秒の本番の録画に進む。
+  どの候補でも 0 パケットなら、候補ごとのパケット数を表示して終わる。
+  計算シードに対する DES 鍵の導出関数（DTV_5606B2_KeyTransfer1/2）は
+  どのコードにも無く、導出できないため、試行も本番も DES 復号なし
+  （生パケットのまま）で録画する。`--no-des` の指定は要らない。
+  計算シードは実機未確認。
 - `--reg05` はレジスタ 0x05 に書く値（16 進数、既定 `a0`。`80`・`20` も選べる）。
 - `--no-des` は DES の復号をしない（生のまま出す）。
 - `--duration` は受信する秒数（既定 10）。
@@ -99,6 +115,33 @@ rechz2w card
 
 カードの電源を入れ、ATR、IFS 要求の応答、カード情報の問い合わせの応答を表示する。
 1 系統目（0x4a）のみが B-CAS スロットにつながっているとみられる。
+
+### seed
+
+```
+rechz2w seed --input2 HEX --tgt39 HEX|auto [--row all|table1:1|table1:63|table2:1|table2:63]
+```
+
+BDA ドライバーの解除シードを、ホスト側で計算して表示する。
+Python 試作（`~/workspace/hz2w-bda-analysis/seed-calc/hz2w_seed.py`）の
+Go への移植で、出力は Python の `seed` と同じ形
+（各候補の digest1/2/3、seed、f、g）。
+`--row` の既定は all（4 候補すべて）。
+`--tgt39 auto` のときだけデバイスを開く（GetCusInfo の 58 バイトから
+target+0x3e39 を読む）。それ以外はデバイスにアクセスしない。
+
+- `--input2`：32B 入力の後半 16B（32 hex 文字）。
+  確実な入手経路は、ベンダーアプリが実際に解除するときの USB キャプチャで、
+  KSPROPERTY Set Id 9 に渡される 32 バイトの後半を読むこと。
+  候補として、プロパティ Get Id 14 の出力 16 バイトがある
+  （RANDOM_SEED_ANALYSIS.md §2.2。**未確認の推論**で、digest2 の入力として
+  使う候補というだけで、確かめられていない）。
+- `--tgt39`：target+0x3e39 の 8B（16 hex 文字）。`auto` ならデバイスの
+  GetCusInfo（要求 0x0c、58 バイト）のオフセット 0x31–0x38 から読む。
+
+計算したシードが本物かどうかは、USB キャプチャで得た観測シード
+（ガード付き書き込み 0x1c で送られる 16 バイト）との比較でしか
+確かめられない。まだ実機での検証はない。
 
 ## ファームウェア
 

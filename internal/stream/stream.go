@@ -172,6 +172,50 @@ func (s *Starter) Stop() error {
 	return s.bridge.StreamStop(s.Channel)
 }
 
+// TrialResult は計算シードの試行 1 回分の結果。
+type TrialResult struct {
+	// Row は試したシードの名前（"calc:table2:1" など）。
+	Row string
+	// Packets は試行で流れた TS パケットの数。
+	Packets int
+	// Err は開始・受信に失敗したときのエラー。成功時は nil。
+	Err error
+}
+
+// TrySeeds は候補のシードを順に試す。各候補について Start（0x05、
+// シードのガード付き書き込み、CF、0x06）→ trial の間だけバルク IN を
+// 読んでパケット数を数え → Stop（0x07）する。DES 復号はしない
+// （計算シードに対する DES 鍵の導出関数がどのコードにも無いため、
+// 生パケットの数だけを数える）。
+// パケットが流れた候補があれば、それを返して試行を終える。
+// どの候補でも流れなければ winner は nil で、候補ごとの結果を返す。
+func TrySeeds(s *Starter, src StreamSource, ep uint8, seeds []Seed, trial time.Duration, log io.Writer) (winner *Seed, results []TrialResult) {
+	if log == nil {
+		log = io.Discard
+	}
+	for i := range seeds {
+		sd := seeds[i]
+		if err := s.Start(sd); err != nil {
+			fmt.Fprintf(log, "候補 %s: 開始に失敗: %v\n", sd.Name, err)
+			results = append(results, TrialResult{Row: sd.Name, Packets: 0, Err: err})
+			continue
+		}
+		packets, _, err := Capture(src, ep, nil, trial, io.Discard)
+		_ = s.Stop()
+		if err != nil {
+			fmt.Fprintf(log, "候補 %s: 受信に失敗: %v\n", sd.Name, err)
+			results = append(results, TrialResult{Row: sd.Name, Packets: 0, Err: err})
+			continue
+		}
+		fmt.Fprintf(log, "候補 %s: 試行で %d パケット\n", sd.Name, packets)
+		results = append(results, TrialResult{Row: sd.Name, Packets: packets})
+		if packets > 0 {
+			return &seeds[i], results
+		}
+	}
+	return nil, results
+}
+
 // Aligner は、バルク IN で読んだバイト列から、0x47 で始まる
 // 188 バイトのパケットを取り出す。recgvmvp の tsdecrypt の考え方と同じ。
 // 見つかったパケットは、パケットごとに区切って返す。
