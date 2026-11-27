@@ -124,10 +124,10 @@ func (c *Card) ResetPulse() error {
 		}
 		c.sleep(step.wait)
 	}
-	if _, err := c.bridge.Send(asv5211.ReqReq23, uint16(c.Addr), 0, 1); err != nil {
+	if _, err := c.bridge.Send(asv5211.ReqReq23, uint16(c.Addr), 0, 0); err != nil {
 		return fmt.Errorf("要求 0x23: %w", err)
 	}
-	if _, err := c.bridge.Send(asv5211.ReqReq21, 0x0100, 0, 1); err != nil {
+	if _, err := c.bridge.Send(asv5211.ReqReq21, 0x0100, 0, 0); err != nil {
 		return fmt.Errorf("要求 0x21: %w", err)
 	}
 	return nil

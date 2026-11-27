@@ -238,6 +238,17 @@ func (b *Board) resetCardIC() error {
 	}
 	v, ok, err := br.RegRead(b.tuner.cardAddr(), 0x09)
 	if err != nil {
+		// 前回の閉じる手順の後の再オープンで、応答がないことがある（実機で毎回交互に起きた）。
+		// 主 GPIO を mask 0xd5 で 0→0xff にしてからリセットのパルスをやり直す。
+		if e := br.GPIO(0xd5, 0x00); e == nil && br.GPIO(0xd5, 0xff) == nil {
+			for _, v := range []uint8{0xff, 0x00, 0xff} {
+				_ = br.GPIO(mask, v)
+				b.sleep(40 * time.Millisecond)
+			}
+			v, ok, err = br.RegRead(b.tuner.cardAddr(), 0x09)
+		}
+	}
+	if err != nil {
 		return fmt.Errorf("ASIE5606 の版の読み出し: %w", err)
 	}
 	if !ok {
@@ -302,13 +313,13 @@ func (b *Board) Close() error {
 	_ = br.StreamStop(1)
 	// 2. 2 系統目のカード側：レジスタ 0x80 = 0、要求 0x21（値 1）。
 	_ = br.RegWrite(0x4c, 0x80, 0x00)
-	_, _ = br.Send(asv5211.ReqReq21, 1, 0, 1)
+	_, _ = br.Send(asv5211.ReqReq21, 1, 0, 0)
 	// 3. 1 系統目のカード側：レジスタ 0x80 = 0、0x04 = 0、0x00 = 0。
 	_ = br.RegWrite(0x4a, 0x80, 0x00)
 	_ = br.RegWrite(0x4a, 0x04, 0x00)
 	_ = br.RegWrite(0x4a, 0x00, 0x00)
 	// 4. 要求 0x21（値 0）。
-	_, _ = br.Send(asv5211.ReqReq21, 0, 0, 1)
+	_, _ = br.Send(asv5211.ReqReq21, 0, 0, 0)
 	// 5. 主 GPIO：値 0x00、mask 0xd4、続けて値 0x08、mask 0x08。
 	_ = br.GPIO(0xd4, 0x00)
 	_ = br.GPIO(0x08, 0x08)

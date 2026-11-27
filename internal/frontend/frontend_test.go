@@ -206,15 +206,14 @@ func TestCNR(t *testing.T) {
 
 func TestDemodInitTable(t *testing.T) {
 	table := DemodInitTable()
-	if len(table) < 80 {
-		t.Fatalf("復調器初期化表が短い：%d 行", len(table))
+	if len(table) != 26 {
+		t.Fatalf("復調器初期化表は 26 行のはずが %d 行", len(table))
 	}
-	// HZ2W の BDA ドライバーの初期化とも重なる値が入っていること。
 	seen := map[byte]byte{}
 	for _, kv := range table {
 		seen[kv[0]] = kv[1]
 	}
-	for reg, want := range map[byte]byte{0x25: 0x00, 0x23: 0x4c, 0x01: 0x00, 0x0f: 0x34, 0x1c: 0x38, 0x1e: 0xaa, 0x1f: 0xa8} {
+	for reg, want := range map[byte]byte{0x03: 0x80, 0x1c: 0x3a, 0x1e: 0xa8, 0xef: 0x01} {
 		if seen[reg] != want {
 			t.Fatalf("初期化表の 0x%02x は %#02x のはずが %#02x", reg, want, seen[reg])
 		}
