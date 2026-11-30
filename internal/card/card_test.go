@@ -167,6 +167,65 @@ func TestPowerOn(t *testing.T) {
 	if !present {
 		t.Fatalf("電源が入ったあと、カードがあると判定されない")
 	}
+	// フィルタ設定（0x04 読み・0x05×3・0x0a）が、リセットのあと・0x05=0xa0 の前に
+	// あること。チューナー0（0x4a）の値。
+	calls := mock.Calls
+	find := func(pred func(usbfs.ControlCall) bool) int {
+		for i, c := range calls {
+			if pred(c) {
+				return i
+			}
+		}
+		return -1
+	}
+	iReset := find(func(c usbfs.ControlCall) bool { return c.Request == asv5211.ReqReq23 && c.Value == 0x004a })
+	iFilterRead := find(func(c usbfs.ControlCall) bool {
+		return c.Request == asv5211.ReqFilterRead && c.Value == 0x0040 && len(c.Data) == 2
+	})
+	iReg05 := find(func(c usbfs.ControlCall) bool {
+		return c.Request == asv5211.ReqRegWrite && c.Value == 0x054a && c.Index == 0x00a0
+	})
+	if iReset < 0 {
+		t.Fatalf("リセットの要求 0x23（値 0x004a）がない")
+	}
+	if iFilterRead < 0 {
+		t.Fatalf("フィルタ表の読み出し（0x04、wValue=0x0040）がない")
+	}
+	if iReg05 < 0 {
+		t.Fatalf("レジスタ 0x05=0xa0 の書き込みがない")
+	}
+	if !(iReset < iFilterRead && iFilterRead < iReg05) {
+		t.Fatalf("フィルタ設定の順序が違う（リセット %d、フィルタ読み %d、0x05 %d）", iReset, iFilterRead, iReg05)
+	}
+	wantWrites := []struct {
+		value, index uint16
+		length       int
+	}{
+		{0x0f40, 0x0000, 2},
+		{0x1f41, 0x00ff, 3},
+		{0x1f43, 0x00ff, 3},
+	}
+	pos := iFilterRead
+	for j, w := range wantWrites {
+		k := -1
+		for i := pos + 1; i < len(calls); i++ {
+			c := calls[i]
+			if c.Request == asv5211.ReqFilterWrite && c.Value == w.value && c.Index == w.index && len(c.Data) == w.length {
+				k = i
+				break
+			}
+		}
+		if k < 0 {
+			t.Fatalf("フィルタの書き込み %d（wValue=%#04x、wIndex=%#04x、wLength=%d）がない", j, w.value, w.index, w.length)
+		}
+		pos = k
+	}
+	iHighSpeed := find(func(c usbfs.ControlCall) bool {
+		return c.Request == asv5211.ReqHighSpeed && len(c.Data) == 1
+	})
+	if iHighSpeed < 0 || iHighSpeed < pos || iHighSpeed > iReg05 {
+		t.Fatalf("要求 0x0a（1 バイトの応答）がフィルタ書き込みのあと・0x05 の前にない")
+	}
 }
 
 func TestExchange(t *testing.T) {

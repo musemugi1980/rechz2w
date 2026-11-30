@@ -25,6 +25,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"time"
 )
 
 // ベンダーリクエスト
@@ -33,7 +34,7 @@ const (
 	ReqRegWrite     = 0x03 // レジスタ書き込み。wValue = addr | reg<<8、wIndex = value。wLength は 2 にする
 	ReqFilterRead   = 0x04 // TS フィルターのレジスタ読み出し
 	ReqFilterWrite  = 0x05 // TS フィルターのレジスタ書き込み
-	ReqStreamStart  = 0x06 // TS を流し始める。HZ2W での実体は未確認（NOTES.md）
+	ReqStreamStart  = 0x06 // TS の開始後の状態読み。ベンダーでは初回 BULK の後に送る（NOTES.md）
 	ReqStreamStop   = 0x07 // TS を止める
 	ReqGPIO         = 0x08 // wValue = value | mask<<8
 	ReqFilterReset  = 0x09 // TS フィルターのリセット。wValue = channel | mode<<8
@@ -315,6 +316,33 @@ func (b *Bridge) FilterWrite16(reg uint8, value uint16) error {
 	return b.FilterWrite8(reg+1, byte(value))
 }
 
+// FilterTableRead は TS フィルターの表を 66B 読む（ストリーム開始時の 0x04）。
+// wValue はチャンネル番号を 0x80 ビットで表す（0 が 0x0000、1 が 0x0080）。
+// FilterReadChannel と同じ慣習。チューナー0 の 0x0000 は、ログがチューナー1
+// （0x0080）のみのため、0x80 ビットを外した推論である。
+// 答えは状態 1 バイトを除いた 65 バイト（末尾は 0x0f）。
+func (b *Bridge) FilterTableRead(channel int) ([]byte, error) {
+	return b.command(ReqFilterRead, uint16(channel)<<7, 0, 65)
+}
+
+// FilterWriteIndexed は TS フィルターの 8 ビットのレジスタ reg に value を書く。
+// FilterWrite8 と違い、wIndex と 3B の応答（状態＋2 バイト）を送る。
+// ベンダーのフィルタ書き込み（0x05）は、wIndex 0x000f / 0x00ff・3B 応答の
+// ものがあるため、こちらを使う。wIndex の意味は未確定（§8.5）。
+// 答えは状態を除いた 2 バイト（value と wIndex の下位の反響）。
+func (b *Bridge) FilterWriteIndexed(reg, value uint8, index uint16) ([]byte, error) {
+	return b.command(ReqFilterWrite, uint16(reg)|uint16(value)<<8, index, 2)
+}
+
+// FilterWriteChannelIndexed はチャンネル channel のフィルターのレジスタ reg に
+// value を、wIndex 付きで書く。チャンネル 1 ではレジスタ番号に 0x80 を立てる。
+func (b *Bridge) FilterWriteChannelIndexed(channel int, reg, value uint8, index uint16) ([]byte, error) {
+	if channel == 1 {
+		reg |= 0x80
+	}
+	return b.FilterWriteIndexed(reg, value, index)
+}
+
 // FilterReadChannel はチャンネル channel のフィルターのレジスタ reg を読む。
 // チャンネル 1 ではレジスタ番号に 0x80 を立てる（coax の readCF と同じ）。
 func (b *Bridge) FilterReadChannel(channel int, reg uint8) (uint8, error) {
@@ -332,8 +360,11 @@ func (b *Bridge) FilterWriteChannel(channel int, reg, value uint8) error {
 	return b.FilterWrite8(reg, value)
 }
 
-// StreamStart は TS のチャンネル channel を流し始める（要求 0x06）。
-// HZ2W で 0x06 が本当にストリーム開始かどうかは未確認（NOTES.md 参照）。
+// StreamStart は TS のチャンネル channel の状態を要求 0x06 で読む。
+// ベンダーでは初回 BULK の後に 1 回だけ送っているため、開始命令ではなく
+// 開始後の状態読みとみられる（MTV_START_CAPTURE_ANALYSIS.md §6、NOTES.md）。
+// ストリーム開始の本体はフィルタ経路（stream.Starter の filterPathStart）で、
+// こちらは初回 BULK のあとに ConfirmStart から呼ぶ。
 func (b *Bridge) StreamStart(channel uint8) error {
 	_, err := b.rawCommand(ReqStreamStart, uint16(channel), 0, 1)
 	return err
@@ -360,7 +391,10 @@ func (b *Bridge) Nonce() ([]byte, error) {
 }
 
 // GuardEncodeByte はガード付き書き込みの 1 バイトの符号化をする。
-// e = value ^ guard[r&15] ^ nonce[r>>4]。r は呼び出し側が決める 1 バイト
+// rechz2w では e = value ^ guard[r&15] ^ nonce[r>>4] を「e」と呼ぶが、
+// ベンダーの用語では e は guard ^ nonce のほうで、こちらは masked
+// （= plain ^ e）にあたる。MTV_START_CAPTURE_ANALYSIS.md §7.1 参照。
+// r は呼び出し側が決める 1 バイト
 // （coax では r = offset*0x3b ^ 0xcd、ベンダーはタイマーの値 ^ 0xcd）。
 func GuardEncodeByte(value, r byte, nonce []byte) byte {
 	return value ^ guardTable[r&0x0f] ^ nonce[r>>4]
@@ -412,4 +446,92 @@ func (b *Bridge) GuardedRead(addr, reg uint8) (byte, error) {
 		return 0, err
 	}
 	return GuardDecodeByte(data[0], data[1], nonce), nil
+}
+
+// BlockWrite は ASIE5606 のコマンドブロック書き込み（ドライバーの 0x1e1e7 相当）。
+// data をワイヤ形式のまま、reg 0x40〜へ 1 バイトずつガード付きで書く。
+// 手順：0x02=長さ（下位バイト）、0x38=(長さ>>8)&1、データ
+// （64B ページの先頭では先に 0x3a にページ番号を書く）、0x00=0x0a。
+// 0x1e1e7 の末尾の 100ms スリープは、呼び出し側で行う。
+// 呼び出し側は、この前に 0x00=0x0c（ガード付き）を書く
+// （5B/9B 呼び出しのログの順序。MTV_START_CAPTURE_ANALYSIS.md §5.2）。
+// data は 1〜255 バイト。
+func (b *Bridge) BlockWrite(addr byte, data []byte) error {
+	if len(data) == 0 || len(data) > 255 {
+		return fmt.Errorf("ブロック書き込みは 1〜255 バイト（%d バイト）", len(data))
+	}
+	if err := b.GuardedWrite(addr, 0x02, []byte{byte(len(data))}); err != nil {
+		return fmt.Errorf("ブロック書き込みのレジスタ 0x02: %w", err)
+	}
+	if err := b.GuardedWrite(addr, 0x38, []byte{byte(len(data) >> 8 & 1)}); err != nil {
+		return fmt.Errorf("ブロック書き込みのレジスタ 0x38: %w", err)
+	}
+	page := -1
+	for i, v := range data {
+		p := i / 64
+		if p != page {
+			if err := b.GuardedWrite(addr, 0x3a, []byte{byte(p)}); err != nil {
+				return fmt.Errorf("ブロック書き込みのページ切り替え（%d）: %w", p, err)
+			}
+			page = p
+		}
+		if err := b.GuardedWrite(addr, 0x40+byte(i%64), []byte{v}); err != nil {
+			return fmt.Errorf("ブロック書き込み（%d バイト目）: %w", i, err)
+		}
+	}
+	if err := b.GuardedWrite(addr, 0x00, []byte{0x0a}); err != nil {
+		return fmt.Errorf("ブロック書き込みのレジスタ 0x00 = 0x0a: %w", err)
+	}
+	return nil
+}
+
+// ReadResponse は ASIE5606 のコマンド応答の読み返し（ドライバーの 0x1e308 相当）。
+// reg 0x39/0x03/0x04 を 50ms 間隔で最大 40 回ポーリングし、応答長
+// （((0x39&1)<<8)|0x03）が expected 以上で 0x04 の bit0 が 1 になったら、
+// reg 0x40〜から応答長バイトをガード付きで読み返す（64B ページ切り替えは
+// reg 0x3a。BlockWrite と同じ規則）。
+// 読み返した値はワイヤ形式のまま返す（ビット反転はしない。応答の意味が
+// 未確定のため、ログの値と同じ形で残す）。
+func (b *Bridge) ReadResponse(addr byte, expected int) ([]byte, error) {
+	var respLen int
+	var r04 byte
+	for i := 0; i < 40; i++ {
+		r39, err := b.GuardedRead(addr, 0x39)
+		if err != nil {
+			return nil, fmt.Errorf("応答のポーリング（0x39）: %w", err)
+		}
+		r03, err := b.GuardedRead(addr, 0x03)
+		if err != nil {
+			return nil, fmt.Errorf("応答のポーリング（0x03）: %w", err)
+		}
+		r04, err = b.GuardedRead(addr, 0x04)
+		if err != nil {
+			return nil, fmt.Errorf("応答のポーリング（0x04）: %w", err)
+		}
+		respLen = int(r39&1)<<8 | int(r03)
+		if r04&1 == 1 && respLen >= expected {
+			break
+		}
+		if i == 39 {
+			return nil, fmt.Errorf("応答がそろわない（最後の長さ %d、0x04 は %#02x）", respLen, r04)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	out := make([]byte, 0, respLen)
+	page := -1
+	for i := 0; i < respLen; i++ {
+		p := i / 64
+		if p != page {
+			if err := b.GuardedWrite(addr, 0x3a, []byte{byte(p)}); err != nil {
+				return nil, fmt.Errorf("応答のページ切り替え（%d）: %w", p, err)
+			}
+			page = p
+		}
+		v, err := b.GuardedRead(addr, 0x40+byte(i%64))
+		if err != nil {
+			return nil, fmt.Errorf("応答の読み出し（%d バイト目）: %w", i, err)
+		}
+		out = append(out, v)
+	}
+	return out, nil
 }

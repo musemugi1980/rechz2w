@@ -133,10 +133,48 @@ func (c *Card) ResetPulse() error {
 	return nil
 }
 
+// channel はこのカードのチューナー番号（1 系統目 0x4a が 0、2 系統目 0x4c が 1）。
+func (c *Card) channel() int {
+	if c.Addr == 0x4c {
+		return 1
+	}
+	return 0
+}
+
+// filterSetup はカード初期化時のフィルタ設定（mAgicTV 起動時の USB キャプチャの記録、
+// MTV_START_CAPTURE_ANALYSIS.md §7.2(f)）。
+// 0x04 読み・0x05×3・0x0a。チューナー0：(0x0040)→(0x0f40,0x0000)、
+// (0x1f41,0x00ff)、(0x1f43,0x00ff)。チューナー1：(0x00c0)→(0x0fc0,0x0000)、
+// (0x1fc1,0x00ff)、(0x1fc3,0x00ff)。その後に req 0x0a
+// （wValue=0x0000、wLength=1、resp=01）。0x0a の意味は未確定のため、
+// まずは値の再現から。0x0a の応答は 1 バイトのため RawSend で読む。
+// 0x05 の 1 回目は wIndex=0・2B 応答のため FilterWriteChannel、
+// 2・3 回目は wIndex 付きの FilterWriteChannelIndexed を使う。
+func (c *Card) filterSetup() error {
+	ch := c.channel()
+	if _, err := c.bridge.FilterReadChannel(ch, 0x40); err != nil {
+		return fmt.Errorf("フィルタの読み出し（0x04）: %w", err)
+	}
+	if err := c.bridge.FilterWriteChannel(ch, 0x40, 0x0f); err != nil {
+		return fmt.Errorf("フィルタの書き込み（0x05、reg 0x40）: %w", err)
+	}
+	if _, err := c.bridge.FilterWriteChannelIndexed(ch, 0x41, 0x1f, 0x00ff); err != nil {
+		return fmt.Errorf("フィルタの書き込み（0x05、reg 0x41）: %w", err)
+	}
+	if _, err := c.bridge.FilterWriteChannelIndexed(ch, 0x43, 0x1f, 0x00ff); err != nil {
+		return fmt.Errorf("フィルタの書き込み（0x05、reg 0x43）: %w", err)
+	}
+	if _, err := c.bridge.RawSend(asv5211.ReqHighSpeed, 0, 0, 1); err != nil {
+		return fmt.Errorf("要求 0x0a: %w", err)
+	}
+	return nil
+}
+
 // PowerOn はカードの電源を入れ、ATR を返す。
 // 手順（hz2w.md「カードインターフェース」）：
 //  1. 主 GPIO を mask 0xd5 で 0x00、続けて 0xff にする。リセットのパルスを出す。
 //     要求 0x23（値 0x004a）・0x21（値 0x0100）を送る。
+//     続けてフィルタ設定（0x04 読み・0x05×3・0x0a）をする（キャプチャの記録）。
 //  2. レジスタ 0x05 = 0xa0、0x04 = 0x00、0x00 = 0x00 を書き、約 100 ms 待って
 //     0x04 を読む（0x01、カードあり）。
 //  3. GPIO を値 0xff、mask 0x01 で書く。0x00 = 0x08、0x04 = 0x80 を書き、
@@ -153,6 +191,10 @@ func (c *Card) PowerOn() ([]byte, error) {
 		return nil, fmt.Errorf("GPIO（mask 0xd5、値 0xff）: %w", err)
 	}
 	if err := c.ResetPulse(); err != nil {
+		return nil, err
+	}
+	// 1b. フィルタ設定（0x04 読み・0x05×3・0x0a）。
+	if err := c.filterSetup(); err != nil {
 		return nil, err
 	}
 	// 2. 電源投入までの書き込みは、通常の書き込み（0x03）を使う。

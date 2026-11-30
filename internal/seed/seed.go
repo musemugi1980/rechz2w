@@ -28,8 +28,11 @@
 // Python 試作（~/workspace/hz2w-bda-analysis/seed-calc/hz2w_seed.py）の
 // Go への忠実な移植である。Go 標準ライブラリの crypto/aes の暗号化を
 // そのまま使うのではなく、H のアルゴリズムを移植している。
-// 計算したシードが本物かどうかは、USB キャプチャで得た観測シードとの
-// 比較でしか確かめられない（NOTES.md 参照）。
+// 計算したシードは、mAgicTV 起動時の USB キャプチャ（2026-11-30）で得た
+// 観測シードと照合済みである：table2:1、input2=01..10、
+// tgt39=00000000000003ff のとき、計算結果は観測シード 1605a7ae… と
+// 完全一致する（MTV_START_CAPTURE_ANALYSIS.md §4）。
+// 既定値は DefaultInput2 / DefaultTgt39、観測シードは ObservedSeed。
 package seed
 
 import (
@@ -53,6 +56,22 @@ var d3Tail = [4]byte{0xef, 0x00, 0xee, 0xfb}
 // VID / PID はターゲット構造体内の格納バイト順（BE 表記 0x04bb / 0x0526）。
 var vid = [2]byte{0x04, 0xbb}
 var pid = [2]byte{0x05, 0x26}
+
+// 観測シードと既定値（mAgicTV 起動時の USB キャプチャ、2026-11-30、
+// MTV_START_CAPTURE_ANALYSIS.md §4）。
+var (
+	// ObservedSeed はキャプチャで観測されたシード（両チューナーで同一）。
+	// セッション不変の定数で、digest1(table2:1)＋digest2(01..10)＋
+	// digest3(00000000000003ff) の DWORD-bswap 和と完全一致する。
+	ObservedSeed = [16]byte{0x16, 0x05, 0xa7, 0xae, 0xc9, 0xe6, 0x92, 0x79, 0xba, 0xed, 0xe5, 0xec, 0x63, 0xbc, 0xc8, 0xe6}
+	// DefaultInput2 は 32B 入力の後半 16B の既定値（01..10 の固定列）。
+	// ベンダーアプリが Set Id 9 に渡す 32B 入力の後半は、この固定列である。
+	DefaultInput2 = [16]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10}
+	// DefaultTgt39 は target+0x3e39 の既定値。2 セッションで同じ値が
+	// 使われたが、デバイス固定性の証明ではない（§8.2）。
+	// --tgt39 auto でデバイスから読み直すこともできる。
+	DefaultTgt39 = [8]byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xff}
+)
 
 // K1 は解除関数の定数 K1（試験用）。
 func K1() [16]byte { return k1 }

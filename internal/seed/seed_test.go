@@ -320,6 +320,35 @@ func TestFourCandidatesRun(t *testing.T) {
 	}
 }
 
+// TestObservedSeed は、既定の input2（01..10）と tgt39（00000000000003ff）で
+// 計算した table2:1 のシードが、mAgicTV 起動時の USB キャプチャで
+// 観測されたシードと一致すること（MTV_START_CAPTURE_ANALYSIS.md §4.1）。
+func TestObservedSeed(t *testing.T) {
+	res, err := Candidates(DefaultInput2, DefaultTgt39, nil)
+	if err != nil {
+		t.Fatalf("Candidates: %v", err)
+	}
+	if len(res) != 4 {
+		t.Fatalf("候補は 4 行のはずが %d 行", len(res))
+	}
+	for _, c := range res {
+		if c.Row == "table2:1" {
+			if c.Seed != ObservedSeed {
+				t.Fatalf("table2:1 のシードは観測シード %x のはずが %x", ObservedSeed, c.Seed)
+			}
+		} else if c.Seed == ObservedSeed {
+			t.Fatalf("%s のシードが観測シードと一致してしまった", c.Row)
+		}
+	}
+	// 既定値がキャプチャの値と一致すること。
+	if DefaultInput2 != [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16} {
+		t.Fatalf("既定の input2 は 01..10 のはずが %x", DefaultInput2)
+	}
+	if DefaultTgt39 != [8]byte{0, 0, 0, 0, 0, 0, 0x03, 0xff} {
+		t.Fatalf("既定の tgt39 は 00000000000003ff のはずが %x", DefaultTgt39)
+	}
+}
+
 func TestD1CandidatesAreRowXorK1(t *testing.T) {
 	for _, r := range tableRows {
 		d1in, err := D1Input(r.name)

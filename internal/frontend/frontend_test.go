@@ -14,6 +14,10 @@ func TestFrequencyCode(t *testing.T) {
 	if got := FrequencyCode(557142857); got != 0x8b49 {
 		t.Fatalf("27ch の周波数ワードは 0x8b49 のはずが %#04x", got)
 	}
+	// キャプチャのチューン（773.142857 MHz）の周波数ワードは 0xc149。
+	if got := FrequencyCode(773142857); got != 0xc149 {
+		t.Fatalf("773.142857 MHz の周波数ワードは 0xc149 のはずが %#04x", got)
+	}
 	// recgvmvp の丸め式 (kHz*64+500)/1000 と同じ。
 	if got := FrequencyCode(473142857); got != FrequencyCode(473142857) {
 		t.Fatalf("丸めが安定しない")
@@ -96,10 +100,17 @@ func TestTuneSteps(t *testing.T) {
 		t.Fatalf("Tune: %v", err)
 	}
 	writes := tuneWrites(t, mock.Calls)
-	// 選局 9 ステップ。復調器への書き込みは [0x30, reg, val]、
+	// 選局の前後（キャプチャのチューンの手順）と 9 ステップ。
+	// チューナー直接 I2C の確認 [0xc0, 0x00]、電源 on、0x1e/0x1f=0xa8、
+	// 9 ステップ、0x1e=0x80・0x1f=0x08、ステップ 8・9 の繰り返し、電源 off。
+	// 復調器への書き込みは [0x30, reg, val]、
 	// チューナーへの書き込みは [0x30, 0xfe, 0xc0, reg, val]。
 	n := FrequencyCode(557142857)
 	want := [][]byte{
+		{0xc0, 0x00},
+		{0x80, 0x05, 0x03, 0x00},
+		{0x30, 0x1e, 0xa8},
+		{0x30, 0x1f, 0xa8},
 		{0x30, 0x25, 0x00},
 		{0x30, 0x23, 0x4d},
 		{0x30, 0xfe, 0xc0, 0x11, 0x00},
@@ -109,6 +120,11 @@ func TestTuneSteps(t *testing.T) {
 		{0x30, 0xfe, 0xc0, 0x11, 0x02},
 		{0x30, 0x01, 0x40},
 		{0x30, 0x23, 0x4c},
+		{0x30, 0x1e, 0x80},
+		{0x30, 0x1f, 0x08},
+		{0x30, 0x01, 0x40},
+		{0x30, 0x23, 0x4c},
+		{0x80, 0x05, 0x00, 0x00},
 	}
 	if len(writes) != len(want) {
 		t.Fatalf("I2C 書き込みは %d 回のはずが %d 回: %x", len(want), len(writes), writes)
@@ -117,6 +133,16 @@ func TestTuneSteps(t *testing.T) {
 		if !bytes.Equal(writes[i], w) {
 			t.Fatalf("書き込み %d は % x のはずが % x", i, w, writes[i])
 		}
+	}
+	// 10B 書き込みは送らない：0x0e の送りで [0xc0, 0x10, …] が無いこと。
+	for _, w := range writes {
+		if len(w) >= 2 && w[0] == 0xc0 && w[1] == 0x10 {
+			t.Fatalf("10B 書き込みが送られている: % x", w)
+		}
+	}
+	// 773.142857 MHz（キャプチャのチューン）も選局できること。
+	if err := f.Tune(773142857); err != nil {
+		t.Fatalf("Tune(773142857): %v", err)
 	}
 }
 

@@ -34,9 +34,9 @@ const usage = `rechz2w — GV-MVP/HZ2W の地上波の録画を試す開発用�
 使い方:
   rechz2w probe   [--firmware FILE] [--tuner 0|1] [--warm] [--device PATH]
   rechz2w tune    --channel N | --freq-mhz F [--firmware FILE] [--tuner 0|1] [--warm] [--device PATH] [--skip-demod-init] [--lock-timeout SEC]
-  rechz2w record  --channel N | --freq-mhz F --out FILE [--firmware FILE] [--tuner 0|1] [--warm] [--device PATH] [--seed a|b|calc] [--duration SEC] [--reg05 HEX] [--no-des] [--skip-demod-init]
+  rechz2w record  --channel N | --freq-mhz F --out FILE [--firmware FILE] [--tuner 0|1] [--warm] [--device PATH] [--seed a|b|c|calc] [--duration SEC] [--reg05 HEX] [--no-des] [--skip-demod-init]
   rechz2w card    [--firmware FILE] [--tuner 0|1] [--warm] [--device PATH]
-  rechz2w seed    --input2 HEX --tgt39 HEX|auto [--row all|table1:1|table1:63|table2:1|table2:63] [--firmware FILE] [--tuner 0|1] [--warm] [--device PATH]
+  rechz2w seed    [--input2 HEX] [--tgt39 HEX|auto] [--row all|table1:1|table1:63|table2:1|table2:63] [--firmware FILE] [--tuner 0|1] [--warm] [--device PATH]
 
 コマンド:
   probe   ファームウェア送信→基板の起動→基板情報→カード検出・ATR を表示する。
@@ -45,13 +45,21 @@ const usage = `rechz2w — GV-MVP/HZ2W の地上波の録画を試す開発用�
           ストリーム開始は実機未検証の実験的機能。
   card    カード情報の問い合わせと ATR を表示する。
   seed    解除シードをホスト側で計算して表示する（デバイスは --tgt39 auto のときだけ使う）。
-          計算したシードが本物かどうかは、USB キャプチャで得た観測シードとの
-          比較でしか確かめられない。
+          --input2 と --tgt39 の既定値は、mAgicTV 起動時の USB キャプチャで
+          確かめられた値（01..10、00000000000003ff）である。
+          既定値で計算した table2:1 のシードは、観測シード 1605a7ae… と一致する。
 
 firmware は I-O DATA の著作物で、リポジトリには含まれない。
 --firmware で利用者指定のファイルを読むこと。
 取り出しは maimainoue の fwtool（asv5211fw）を参照のこと。
 `
+
+// --input2 / --tgt39 の既定値（seed.DefaultInput2 / seed.DefaultTgt39 の 16 進表記）。
+// mAgicTV 起動時の USB キャプチャで確かめられた値。
+var (
+	defaultInput2Hex = hex.EncodeToString(seed.DefaultInput2[:])
+	defaultTgt39Hex  = hex.EncodeToString(seed.DefaultTgt39[:])
+)
 
 func main() {
 	if len(os.Args) < 2 {
@@ -170,8 +178,8 @@ func (ff *freqFlags) freqHz() (uint32, error) {
 		return frontend.UHFChannelHz(ff.channel)
 	}
 	if ff.freqMHz != 0 {
-		if ff.freqMHz < 90 || ff.freqMHz > 773 {
-			return 0, fmt.Errorf("--freq-mhz は 90〜773 MHz（%v MHz）", ff.freqMHz)
+		if ff.freqMHz < 90 || ff.freqMHz > 774 {
+			return 0, fmt.Errorf("--freq-mhz は 90〜774 MHz（%v MHz）", ff.freqMHz)
 		}
 		return uint32(ff.freqMHz * 1e6), nil
 	}
@@ -294,9 +302,9 @@ func runRecord(args []string) error {
 	var ff freqFlags
 	addFreqFlags(fs, &ff)
 	out := fs.String("out", "", "TS の書き出し先のファイル（必須）")
-	seedName := fs.String("seed", "a", "シードの候補（a: coax シード、b: 全部 0、calc: 計算シード）")
-	input2Hex := fs.String("input2", "", "32B 入力の後半 16B（32 hex 文字）。--seed calc のとき必須")
-	tgt39Hex := fs.String("tgt39", "", "target+0x3e39 の 8B（16 hex 文字）または auto（デバイスの GetCusInfo から読む）。--seed calc のとき、空なら auto")
+	seedName := fs.String("seed", "a", "シードの候補（a: coax シード、b: 全部 0、c: 観測シード、calc: 計算シード）")
+	input2Hex := fs.String("input2", defaultInput2Hex, "32B 入力の後半 16B（32 hex 文字）。--seed calc のときだけ使う。既定は 01..10")
+	tgt39Hex := fs.String("tgt39", defaultTgt39Hex, "target+0x3e39 の 8B（16 hex 文字）または auto（デバイスの GetCusInfo から読む）。--seed calc のときだけ使う。既定は 00000000000003ff")
 	trialSec := fs.Int("trial-sec", 5, "--seed calc のとき、候補ごとに試す秒数")
 	durationSec := fs.Int("duration", 10, "受信する秒数")
 	reg05 := fs.String("reg05", "a0", "レジスタ 0x05 に書く値（16 進数、既定 a0。80・20 も選べる）")
@@ -309,14 +317,11 @@ func runRecord(args []string) error {
 	if *out == "" {
 		return fmt.Errorf("--out を指定すること")
 	}
-	if *seedName != "a" && *seedName != "b" && *seedName != "calc" {
-		return fmt.Errorf("--seed は a、b、calc のどれか（%q）", *seedName)
+	if *seedName != "a" && *seedName != "b" && *seedName != "c" && *seedName != "calc" {
+		return fmt.Errorf("--seed は a、b、c、calc のどれか（%q）", *seedName)
 	}
 	calc := *seedName == "calc"
-	if calc && *input2Hex == "" {
-		return fmt.Errorf("--seed calc には --input2 が要る")
-	}
-	if !calc && (*input2Hex != "" || *tgt39Hex != "") {
+	if !calc && (*input2Hex != defaultInput2Hex || *tgt39Hex != defaultTgt39Hex) {
 		return fmt.Errorf("--input2 / --tgt39 は --seed calc のときだけ指定できる")
 	}
 	if calc && *trialSec <= 0 {
@@ -347,6 +352,8 @@ func runRecord(args []string) error {
 	starter.Reg05 = byte(reg05Val)
 	starter.SkipDES = *noDES
 	starter.Log = os.Stderr
+	// 解除ラウンドは両チューナー分行う（ベンダーの順序。1 系統目 0x4a、2 系統目 0x4c）。
+	starter.CardAddrs = []byte{board.Tuner(0).CardAddr(), board.Tuner(1).CardAddr()}
 	fmt.Fprintln(os.Stderr, "注意：ストリーム開始は実機未検証の実験的機能。TS が流れないことがある。")
 	if calc {
 		return runRecordCalc(b, info, starter, calcInput2, *tgt39Hex, *trialSec, *durationSec, *out)
@@ -360,25 +367,34 @@ func runRecord(args []string) error {
 	}
 	defer starter.Stop()
 	var cipher *stream.StreamCipher
-	if !*noDES {
+	if !*noDES && seed.HasDES() {
 		c, err := stream.NewStreamCipher(seed.Whitening, seed.KeyHead, seed.KeyTail)
 		if err != nil {
 			return err
 		}
 		cipher = c
+	} else if !seed.HasDES() {
+		// 観測シード c は DES 鍵の導出が未確定のため、生のまま録画する。
+		fmt.Fprintln(os.Stderr, "シード c は DES 鍵が未確定のため、DES 復号なし（生のまま）で録画する。")
 	}
 	f, err := os.Create(*out)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	packets, n, err := stream.Capture(stream.DeviceStreamSource{Dev: b.Device()}, b.Tuner().BulkEndpoint(), cipher, time.Duration(*durationSec)*time.Second, f)
+	// 初回 BULK のあとに要求 0x06 を送る（ベンダーの順序）。
+	onFirst := func() {
+		if err := starter.ConfirmStart(); err != nil {
+			fmt.Fprintf(os.Stderr, "要求 0x06 に失敗: %v\n", err)
+		}
+	}
+	packets, n, err := stream.CaptureWithHook(stream.DeviceStreamSource{Dev: b.Device()}, b.Tuner().BulkEndpoint(), cipher, time.Duration(*durationSec)*time.Second, f, onFirst)
 	if err != nil {
 		return err
 	}
 	fmt.Printf("受信：%d パケット、%d バイト → %s\n", packets, n, *out)
 	if packets == 0 {
-		fmt.Fprintln(os.Stderr, "パケットが 0 個だった。シード（--seed b）やレジスタ 0x05（--reg05 80/20）を変えて試すか、NOTES.md の未解決点を見ること。")
+		fmt.Fprintln(os.Stderr, "パケットが 0 個だった。シード（--seed b/c）やレジスタ 0x05（--reg05 80/20）を変えて試すか、NOTES.md の未解決点を見ること。")
 	}
 	return nil
 }
@@ -442,7 +458,13 @@ func runRecordCalc(b *board.Board, info *board.CustomerInfo, starter *stream.Sta
 		return err
 	}
 	defer f.Close()
-	packets, n, err := stream.Capture(stream.DeviceStreamSource{Dev: b.Device()}, b.Tuner().BulkEndpoint(), nil, time.Duration(durationSec)*time.Second, f)
+	// 初回 BULK のあとに要求 0x06 を送る（ベンダーの順序）。
+	onFirst := func() {
+		if err := starter.ConfirmStart(); err != nil {
+			fmt.Fprintf(os.Stderr, "要求 0x06 に失敗: %v\n", err)
+		}
+	}
+	packets, n, err := stream.CaptureWithHook(stream.DeviceStreamSource{Dev: b.Device()}, b.Tuner().BulkEndpoint(), nil, time.Duration(durationSec)*time.Second, f, onFirst)
 	if err != nil {
 		return err
 	}
@@ -497,15 +519,12 @@ func runSeed(args []string) error {
 	fs := flag.NewFlagSet("seed", flag.ExitOnError)
 	var df deviceFlags
 	addDeviceFlags(fs, &df)
-	input2Hex := fs.String("input2", "", "32B 入力の後半 16B（32 hex 文字）。必須")
-	tgt39Hex := fs.String("tgt39", "", "target+0x3e39 の 8B（16 hex 文字）または auto（デバイスの GetCusInfo から読む）。必須")
+	input2Hex := fs.String("input2", defaultInput2Hex, "32B 入力の後半 16B（32 hex 文字）。既定は 01..10")
+	tgt39Hex := fs.String("tgt39", defaultTgt39Hex, "target+0x3e39 の 8B（16 hex 文字）または auto（デバイスの GetCusInfo から読む）。既定は 00000000000003ff")
 	row := fs.String("row", "all", "table1:1 / table1:63 / table2:1 / table2:63 / all（既定 all）")
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
 	if err := fs.Parse(args); err != nil {
 		return err
-	}
-	if *input2Hex == "" {
-		return fmt.Errorf("--input2 を指定すること")
 	}
 	input2b, err := parseHexFlag(*input2Hex, 16, "--input2")
 	if err != nil {
@@ -513,9 +532,6 @@ func runSeed(args []string) error {
 	}
 	var input2 [16]byte
 	copy(input2[:], input2b)
-	if *tgt39Hex == "" {
-		return fmt.Errorf("--tgt39 を指定すること（16 hex 文字か auto）")
-	}
 	var tgt39 [8]byte
 	if *tgt39Hex == "auto" {
 		b, info, err := openBoard(&df)
@@ -553,6 +569,11 @@ func runSeed(args []string) error {
 		fmt.Printf("  digest3=%x\n", c.Digest3)
 		fmt.Printf("  seed   =%x\n", c.Seed)
 		fmt.Printf("  f      =%x  g=%x\n", c.F, c.G)
+		// 観測シードとの照合。既定値（input2=01..10、tgt39=00000000000003ff）の
+		// table2:1 は、キャプチャで観測されたシードと一致するはず。
+		if c.Seed == seed.ObservedSeed {
+			fmt.Printf("  ※ 観測シード（%x）と一致\n", seed.ObservedSeed)
+		}
 	}
 	return nil
 }

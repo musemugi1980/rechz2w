@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"rechz2w/internal/asv5211"
+	"rechz2w/internal/seed"
 	"rechz2w/internal/usbfs"
 )
 
@@ -105,15 +106,52 @@ func TestAlignerNoSync(t *testing.T) {
 	}
 }
 
+// unguardStream は 0x1c の wIndex から元の値を戻す
+// （asv5211_test.go の unguard と同じ考え方）。
+func unguardStream(index uint16, nonce []byte) byte {
+	e := byte(index)
+	r := byte(index>>8) ^ e
+	guard := asv5211.GuardTable()
+	return e ^ guard[r&0x0f] ^ nonce[r>>4]
+}
+
+// guardedPairs は、addr へのガード付き書き込み（0x1c）を
+// (reg, value) の列に直す。
+func guardedPairs(t *testing.T, calls []usbfs.ControlCall, addr byte, nonce []byte) [][2]byte {
+	t.Helper()
+	var out [][2]byte
+	for _, c := range calls {
+		if c.Request != asv5211.ReqGuardedWrite {
+			continue
+		}
+		if byte(c.Value) != addr {
+			continue
+		}
+		reg := byte(c.Value >> 8)
+		out = append(out, [2]byte{reg, unguardStream(c.Index, nonce)})
+	}
+	return out
+}
+
+// findCall は、条件に合う最初の呼び出しの位置を返す。無ければ -1。
+func findCall(calls []usbfs.ControlCall, pred func(usbfs.ControlCall) bool) int {
+	for i, c := range calls {
+		if pred(c) {
+			return i
+		}
+	}
+	return -1
+}
+
 func TestStartSequence(t *testing.T) {
 	// 0x1a の nonce は固定の値を返す。
+	nonce := make([]byte, 16)
+	for i := range nonce {
+		nonce[i] = byte(i)
+	}
 	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
 		if c.Request == asv5211.ReqNonce {
-			out := make([]byte, 16)
-			for i := range out {
-				out[i] = byte(i)
-			}
-			return out, nil
+			return append([]byte(nil), nonce...), nil
 		}
 		out := make([]byte, len(c.Data))
 		if len(out) > 0 {
@@ -122,6 +160,8 @@ func TestStartSequence(t *testing.T) {
 		return out, nil
 	}}
 	s := NewStarter(asv5211.New(mock), 0x4a)
+	s.Channel = 1
+	s.Sleep = func(time.Duration) {}
 	seed, err := LookupSeed("a")
 	if err != nil {
 		t.Fatalf("LookupSeed: %v", err)
@@ -129,37 +169,107 @@ func TestStartSequence(t *testing.T) {
 	if err := s.Start(seed); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	// 呼び出しの順序を確かめる。
-	// 1. レジスタ 0x05 = 0xa0（0x03）。
-	// 2. 平文の 0 書き（0x0d/0x0e で [0x10, 0×16] を 17 バイト）。
-	// 3. ガード付き書き込み（0x1c）16 回（シード）。
-	// 4. CF：0x40=0（0x03）、0x41/0x43=0x1fff（0x03×4）。
-	// 5. 要求 0x06。
 	calls := mock.Calls
-	if len(calls) == 0 {
-		t.Fatalf("呼び出しがない")
-	}
-	if calls[0].Request != asv5211.ReqRegWrite || byte(calls[0].Value>>8) != 0x05 || byte(calls[0].Index) != 0xa0 {
-		t.Fatalf("最初はレジスタ 0x05=0xa0 のはずが req=%#02x val=%#04x idx=%#04x", calls[0].Request, calls[0].Value, calls[0].Index)
-	}
-	var guarded, reg06 int
+	// 要求 0x06 は Start では送らない（初回 BULK のあとに ConfirmStart で送る）。
 	for _, c := range calls {
-		if c.Request == asv5211.ReqGuardedWrite {
-			guarded++
+		if c.Request == asv5211.ReqStreamStart {
+			t.Fatalf("Start で要求 0x06 が送られている")
 		}
+	}
+	// ガード付き書き込みの順序：設定 5B → 設定 9B → シード → 末尾の 9B。
+	// 平文の 0 書きはガード付きではないため、ここには現れない。
+	coax := CoaxSeed
+	want := [][2]byte{
+		{0x00, 0x0c}, {0x02, 0x05}, {0x38, 0x00}, {0x3a, 0x00},
+		{0x40, 0x00}, {0x41, 0x83}, {0x42, 0x80}, {0x43, 0x7f}, {0x44, 0x7c}, {0x00, 0x0a},
+		{0x00, 0x0c}, {0x02, 0x09}, {0x38, 0x00}, {0x3a, 0x00},
+		{0x40, 0x00}, {0x41, 0x00}, {0x42, 0xa0}, {0x43, 0x09}, {0x44, 0x4c},
+		{0x45, 0x00}, {0x46, 0x00}, {0x47, 0x00}, {0x48, 0xe5}, {0x00, 0x0a},
+	}
+	for i, b := range coax {
+		want = append(want, [2]byte{0x10 + byte(i), b})
+	}
+	want = append(want, [][2]byte{
+		{0x00, 0x0c}, {0x02, 0x09}, {0x38, 0x00}, {0x3a, 0x00},
+		{0x40, 0x00}, {0x41, 0x02}, {0x42, 0xa0}, {0x43, 0x09}, {0x44, 0x0c},
+		{0x45, 0x00}, {0x46, 0x00}, {0x47, 0x00}, {0x48, 0xa7}, {0x00, 0x0a},
+	}...)
+	got := guardedPairs(t, calls, 0x4a, nonce)
+	if len(got) != len(want) {
+		t.Fatalf("ガード付き書き込みは %d 回のはずが %d 回: %v", len(want), len(got), got)
+	}
+	for i, w := range want {
+		if got[i] != w {
+			t.Fatalf("ガード付き書き込み %d は reg %#02x=%#02x のはずが reg %#02x=%#02x", i, w[0], w[1], got[i][0], got[i][1])
+		}
+	}
+	// レジスタ 0x05=0xa0（0x03）は、シードのあと・フィルタ経路の前にあること。
+	i05 := findCall(calls, func(c usbfs.ControlCall) bool {
+		return c.Request == asv5211.ReqRegWrite && c.Value == 0x054a && c.Index == 0x00a0
+	})
+	if i05 < 0 {
+		t.Fatalf("レジスタ 0x05=0xa0 の書き込みがない")
+	}
+	iSeedLast := findCall(calls, func(c usbfs.ControlCall) bool {
+		return c.Request == asv5211.ReqGuardedWrite && byte(c.Value>>8) == 0x1f
+	})
+	iFilter := findCall(calls, func(c usbfs.ControlCall) bool {
+		return c.Request == asv5211.ReqFilterRead
+	})
+	if !(iSeedLast < i05 && i05 < iFilter) {
+		t.Fatalf("0x05 の書き込みの順序が違う（シード %d、0x05 %d、フィルタ %d）", iSeedLast, i05, iFilter)
+	}
+	// フィルタ経路の順序：0x04（66B 読み、wValue=0x0080）→ 0x09（wValue=0x0101）
+	// → 0x05×3（wValue=0x00bf/0x1fc1/0x1fc3、wIndex=0x000f/0x00ff/0x00ff）。
+	i04 := findCall(calls, func(c usbfs.ControlCall) bool {
+		return c.Request == asv5211.ReqFilterRead && c.Value == 0x0080 && len(c.Data) == 66
+	})
+	i09 := findCall(calls, func(c usbfs.ControlCall) bool {
+		return c.Request == asv5211.ReqFilterReset && c.Value == 0x0101
+	})
+	if i04 < 0 {
+		t.Fatalf("フィルタ表の読み出し（0x04、wValue=0x0080、66B）がない")
+	}
+	if i09 < 0 || i09 < i04 {
+		t.Fatalf("フィルタのリセット（0x09、wValue=0x0101）が 0x04 のあとにない")
+	}
+	wantWrites := []struct {
+		value, index uint16
+	}{
+		{0x00bf, 0x000f},
+		{0x1fc1, 0x00ff},
+		{0x1fc3, 0x00ff},
+	}
+	pos := i09
+	for j, w := range wantWrites {
+		k := -1
+		for i := pos + 1; i < len(calls); i++ {
+			c := calls[i]
+			if c.Request == asv5211.ReqFilterWrite && c.Value == w.value && c.Index == w.index && len(c.Data) == 3 {
+				k = i
+				break
+			}
+		}
+		if k < 0 {
+			t.Fatalf("フィルタの書き込み %d（wValue=%#04x、wIndex=%#04x）がない", j, w.value, w.index)
+		}
+		pos = k
+	}
+	// ConfirmStart で要求 0x06 が 1 回だけ送られること。
+	if err := s.ConfirmStart(); err != nil {
+		t.Fatalf("ConfirmStart: %v", err)
+	}
+	var reg06 int
+	for _, c := range mock.Calls {
 		if c.Request == asv5211.ReqStreamStart {
 			reg06++
+			if c.Value != 0x0001 {
+				t.Fatalf("要求 0x06 の wValue は 0x0001 のはずが %#04x", c.Value)
+			}
 		}
-	}
-	if guarded != 16 {
-		t.Fatalf("ガード付き書き込みは 16 回のはずが %d 回", guarded)
 	}
 	if reg06 != 1 {
 		t.Fatalf("要求 0x06 は 1 回のはずが %d 回", reg06)
-	}
-	last := calls[len(calls)-1]
-	if last.Request != asv5211.ReqStreamStart {
-		t.Fatalf("最後は要求 0x06 のはずが %#02x", last.Request)
 	}
 }
 
@@ -227,8 +337,11 @@ func TestLookupSeed(t *testing.T) {
 	if _, err := LookupSeed("b"); err != nil {
 		t.Fatalf("b: %v", err)
 	}
-	if _, err := LookupSeed("c"); err == nil {
-		t.Fatalf("c が通ってしまった")
+	if _, err := LookupSeed("c"); err != nil {
+		t.Fatalf("c: %v", err)
+	}
+	if _, err := LookupSeed("d"); err == nil {
+		t.Fatalf("d が通ってしまった")
 	}
 	// シード a の鍵が coax シードの鍵と一致すること。
 	a, _ := LookupSeed("a")
@@ -237,6 +350,24 @@ func TestLookupSeed(t *testing.T) {
 	}
 	if !bytes.Equal(a.KeyTail, []byte{0xac, 0x04, 0x90, 0x84, 0x80, 0x04, 0x80, 0xc0}) {
 		t.Fatalf("シード a の鍵（末尾）が違う: % x", a.KeyTail)
+	}
+	if !a.HasDES() {
+		t.Fatalf("シード a は DES 鍵があるはず")
+	}
+	b, _ := LookupSeed("b")
+	if !b.HasDES() {
+		t.Fatalf("シード b は DES 鍵があるはず")
+	}
+	// シード c は観測シードで、DES 鍵は無い。
+	c, _ := LookupSeed("c")
+	if c.Seed != seed.ObservedSeed {
+		t.Fatalf("シード c は観測シードのはずが %x", c.Seed)
+	}
+	if c.HasDES() {
+		t.Fatalf("シード c は DES 鍵が無い（未確定の）はず")
+	}
+	if c.PlainZeroFirst {
+		t.Fatalf("シード c は平文の 0 書きをしないはず")
 	}
 }
 
@@ -331,15 +462,16 @@ func TestTrySeeds(t *testing.T) {
 		t.Fatalf("要求 0x07 は 2 回のはずが %d 回", stops)
 	}
 	// 計算シードは平文の 0 書きをしない（ベンダーの解除関数の手順と同じ）。
-	// ガード付き書き込みは候補ごとに 16 回のはず。
+	// ガード付き書き込みは候補ごとに 54 回のはず（設定 5B 呼び出し 10 回、
+	// 設定 9B 呼び出し 14 回、シード 16 回、末尾の 9B 呼び出し 14 回）。
 	var guarded int
 	for _, c := range mock.Calls {
 		if c.Request == asv5211.ReqGuardedWrite {
 			guarded++
 		}
 	}
-	if guarded != 32 {
-		t.Fatalf("ガード付き書き込みは 32 回のはずが %d 回", guarded)
+	if guarded != 108 {
+		t.Fatalf("ガード付き書き込みは 108 回のはずが %d 回", guarded)
 	}
 }
 
@@ -375,6 +507,117 @@ func TestTrySeedsAllZero(t *testing.T) {
 	for _, r := range results {
 		if r.Packets != 0 || r.Err != nil {
 			t.Fatalf("0 パケット・エラーなしのはずが %+v", r)
+		}
+	}
+}
+
+func TestCaptureWithHook(t *testing.T) {
+	two := append(packetOf(0x11), packetOf(0x22)...)
+	src := &fakeSource{chunks: [][]byte{two}}
+	var out bytes.Buffer
+	hooked := 0
+	packets, n, err := CaptureWithHook(src, 0x81, nil, 5*time.Second, &out, func() { hooked++ })
+	if err != nil {
+		t.Fatalf("CaptureWithHook: %v", err)
+	}
+	if packets != 2 {
+		t.Fatalf("パケットは 2 個のはずが %d 個", packets)
+	}
+	if n != int64(len(two)) {
+		t.Fatalf("読み出しは %d バイトのはずが %d バイト", len(two), n)
+	}
+	if hooked != 1 {
+		t.Fatalf("フックは初回チャンクで 1 回だけのはずが %d 回", hooked)
+	}
+	// チャンクが無ければフックは呼ばれない。
+	empty := &fakeSource{chunks: [][]byte{}}
+	hooked = 0
+	packets, _, err = CaptureWithHook(empty, 0x81, nil, 5*time.Second, &out, func() { hooked++ })
+	if err != nil {
+		t.Fatalf("CaptureWithHook（空）: %v", err)
+	}
+	if packets != 0 {
+		t.Fatalf("パケットは 0 個のはずが %d 個", packets)
+	}
+	if hooked != 0 {
+		t.Fatalf("チャンクが無ければフックは呼ばれないはずが %d 回", hooked)
+	}
+}
+
+// guardedReadResp は、ガード付き読み出し（0x1b）の答えを作る。
+// c = 0 として、b1 = b2 = value ^ guard[0] ^ nonce[0]。
+func guardedReadResp(value byte, nonce []byte) []byte {
+	guard := asv5211.GuardTable()
+	b2 := value ^ guard[0] ^ nonce[0]
+	return []byte{1, b2, b2}
+}
+
+func TestObserveCommandBlock(t *testing.T) {
+	// ログのバッチ2 の 40B ブロック（固定部 11B＋可変部 29B）と、
+	// その直後の読み返し（29B）の値。
+	data := []byte{
+		0x00, 0x00, 0x24, 0x09, 0x2c, 0x00, 0x00, 0x78, 0x00, 0x78, 0x80,
+		0xce, 0xe6, 0x30, 0x62, 0x7d, 0x95, 0xe0, 0xa1, 0xf4, 0xfa, 0x37, 0x28, 0x35, 0xfa, 0x93,
+		0x25, 0x7b, 0x66, 0xe9, 0x61, 0xc6, 0xde, 0x7b, 0xdb, 0x07, 0xa2, 0xe5, 0x00, 0x57,
+	}
+	resp := []byte{
+		0x00, 0x00, 0x98, 0x00, 0xa8, 0x00, 0x00, 0x10, 0x00, 0xb8, 0x13, 0x2a, 0x8f, 0x90, 0x6f,
+		0xae, 0xca, 0x96, 0xb9, 0x8a, 0xd4, 0xb2, 0x03, 0x1d, 0x2e, 0x80, 0x09, 0x00, 0xcf,
+	}
+	nonce := make([]byte, 16)
+	for i := range nonce {
+		nonce[i] = byte(i)
+	}
+	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+		if c.Request == asv5211.ReqNonce {
+			return append([]byte(nil), nonce...), nil
+		}
+		if c.Request == asv5211.ReqGuardedRead {
+			reg := byte(c.Value >> 8)
+			var v byte
+			switch reg {
+			case 0x39:
+				v = 0x00
+			case 0x03:
+				v = byte(len(resp))
+			case 0x04:
+				v = 0x81
+			default:
+				if reg >= 0x40 && int(reg-0x40) < len(resp) {
+					v = resp[reg-0x40]
+				}
+			}
+			return guardedReadResp(v, nonce), nil
+		}
+		out := make([]byte, len(c.Data))
+		if len(out) > 0 {
+			out[0] = 1
+		}
+		return out, nil
+	}}
+	s := NewStarter(asv5211.New(mock), 0x4a)
+	s.Sleep = func(time.Duration) {}
+	got, err := s.ObserveCommandBlock(data)
+	if err != nil {
+		t.Fatalf("ObserveCommandBlock: %v", err)
+	}
+	if !bytes.Equal(got, resp) {
+		t.Fatalf("応答は % x のはずが % x", resp, got)
+	}
+	// 書き込みの順序：0x02=40、0x38=0、0x3a=0、40B を 0x40〜0x67 へ、
+	// 0x00=0x0a、続けて 0x3a=0x00、0x00=0x0c。
+	pairs := guardedPairs(t, mock.Calls, 0x4a, nonce)
+	want := [][2]byte{{0x02, 0x28}, {0x38, 0x00}, {0x3a, 0x00}}
+	for i, b := range data {
+		want = append(want, [2]byte{0x40 + byte(i), b})
+	}
+	want = append(want, [2]byte{0x00, 0x0a}, [2]byte{0x3a, 0x00}, [2]byte{0x00, 0x0c})
+	if len(pairs) < len(want) {
+		t.Fatalf("ガード付き書き込みは少なくとも %d 回のはずが %d 回", len(want), len(pairs))
+	}
+	for i, w := range want {
+		if pairs[i] != w {
+			t.Fatalf("書き込み %d は reg %#02x=%#02x のはずが reg %#02x=%#02x", i, w[0], w[1], pairs[i][0], pairs[i][1])
 		}
 	}
 }

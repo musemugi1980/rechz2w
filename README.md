@@ -20,15 +20,17 @@ recgvmvp（GV-MVP/VZ 用の録画コマンド）の HZ2W 相当を目指した�
 | keepalive と閉じる手順 | 成功。機器は消えず、繰り返し open/close できた |
 | カードの検出・ATR・T=1 | 成功（ATR 3b f0 12 00 ff 91 81 b1 7c 45 1f 03 99、IFS 要求・カード情報も成功） |
 | 選局・ロック・C/N | 成功（修正後。受信できる ch で C/N 表示）。ただしロックが不安定で、同じチャンネルでも 3〜4 割で選局が効かない（0x80=af、0xb0=a0 のまま）。再試行すればロックする。電波か初期化のタイミングかは未切り分け |
-| ストリーム開始（record） | **0 パケット。** シード a/b、reg05 a0/80/20、`--no-des` の 6 通りすべてで TS が 0 パケット。既知のシードを書くだけでは TS が出ない。計算シード（--seed calc）は実機未確認 |
+| ストリーム開始（record） | **0 パケット。** シード a/b、reg05 a0/80/20、`--no-des` の 6 通りすべてで TS が 0 パケット。既知のシードを書くだけでは TS が出ない。計算シード（--seed calc）は実機未確認。2026-11-30 の mAgicTV 起動時 USB キャプチャの解析で、ストリーム開始はフィルタ経路（0x04→0x09→0x05×3→BULK→0x06）、解除シードはセッション不変の定数でホスト側で再計算できることが分かり、実装をそれに合わせた（`--seed c` / `--seed calc`、既定 input2/tgt39）。この新しい手順での実機確認はまだない |
 
 C/N の 25.00 dB は、生値 0 のときの既定値で、実測ではない。
 
 確認したのは 1 系統目（0x30 / 0x4a）だけ。2 系統目（0x34 / 0x4c）は未確認。
 
 `record` は、既知のシードを直接書く方式の試作である。
-ドライバーの解除関数が作る本物のシードは、起動時の乱数から作られるため
-ホスト側で再計算できない（NOTES.md 参照）。そのため、効くかどうかは実機で試すしかない。
+解除シードは、起動時の乱数に依存しないセッション不変の定数で
+（観測シード 1605a7aec9e69279baede5ec63bcc8e6、両チューナー同一）、
+ホスト側で再計算できる（`--seed c` がそのままの値、`--seed calc` が計算）。
+それでも TS が流れるかどうかは実機で試すしかない。
 
 ## 使い方
 
@@ -45,11 +47,14 @@ go build ./...
 # 録画の試作（10 秒、coax シード）
 ./rechz2w record --channel 27 --out /tmp/test.ts --firmware /path/to/asv5211-firmware.bin
 
-# 計算シードで録画を試す（--input2 は下記の seed の説明を参照）
-./rechz2w record --channel 27 --out /tmp/test.ts --seed calc --input2 <32 hex> --firmware /path/to/asv5211-firmware.bin
+# 観測シード（mAgicTV 起動時キャプチャで確かめた値）で録画を試す
+./rechz2w record --channel 27 --out /tmp/test.ts --seed c --firmware /path/to/asv5211-firmware.bin
 
-# 解除シードの計算だけする（デバイスは要らない）
-./rechz2w seed --input2 <32 hex> --tgt39 <16 hex>
+# 計算シードで録画を試す（--input2 / --tgt39 は省略できる。既定は 01..10 / 00000000000003ff）
+./rechz2w record --channel 27 --out /tmp/test.ts --seed calc --firmware /path/to/asv5211-firmware.bin
+
+# 解除シードの計算だけする（デバイスは要らない。既定値で観測シードと一致する）
+./rechz2w seed
 
 # カード情報
 ./rechz2w card --firmware /path/to/asv5211-firmware.bin
@@ -82,13 +87,18 @@ rechz2w tune --channel N | --freq-mhz F [--skip-demod-init] [--lock-timeout SEC]
 ### record（実験的機能）
 
 ```
-rechz2w record --channel N | --freq-mhz F --out FILE [--seed a|b|calc] [--input2 HEX] [--tgt39 HEX|auto] [--trial-sec SEC] [--duration SEC] [--reg05 HEX] [--no-des] [--skip-demod-init]
+rechz2w record --channel N | --freq-mhz F --out FILE [--seed a|b|c|calc] [--input2 HEX] [--tgt39 HEX|auto] [--trial-sec SEC] [--duration SEC] [--reg05 HEX] [--no-des] [--skip-demod-init]
 ```
 
 - `--seed a`（既定）：coax のシード＋DES 鍵（確信度：中）。
 - `--seed b`：全部 0 のシード＋ whitening・DES 鍵（確信度：低〜中）。
-- `--seed calc`：解除シードをホスト側で計算して試す。`--input2`（必須）と
-  `--tgt39`（省略時はデバイスの GetCusInfo から自動で読む）を指定する。
+- `--seed c`：mAgicTV 起動時の USB キャプチャで観測されたシード
+  （1605a7aec9e69279baede5ec63bcc8e6、両チューナー同一・セッション不変）。
+  DES 鍵の導出は未確定のため、DES 復号なし（生のまま）で録画する。
+- `--seed calc`：解除シードをホスト側で計算して試す。`--input2` と
+  `--tgt39` は省略でき、既定はキャプチャで確かめた値
+  （input2=01..10、tgt39=00000000000003ff）。
+  `auto` ならデバイスの GetCusInfo から読む。
   4 候補を table2:1、table1:1、table2:63、table1:63 の順に試し、各候補は
   `--trial-sec` 秒（既定 5 秒）だけ受信してパケット数を数える。
   パケットが流れた候補があれば、その候補で `--duration` 秒の本番の録画に進む。
@@ -101,7 +111,15 @@ rechz2w record --channel N | --freq-mhz F --out FILE [--seed a|b|calc] [--input2
 - `--no-des` は DES の復号をしない（生のまま出す）。
 - `--duration` は受信する秒数（既定 10）。
 - パケットが 0 個のときは、シードやレジスタ 0x05 を変えて試すこと。
-  それでも流れない場合は、NOTES.md の未解決点（要求 0x06 の未特定など）を見ること。
+  それでも流れない場合は、NOTES.md の未解決点を見ること。
+
+ストリーム開始の手順は、mAgicTV 起動時の USB キャプチャの記録に合わせた
+（MTV_START_CAPTURE_ANALYSIS.md §6.2）：解除（設定 5B 呼び出し→設定 9B 呼び出し→
+シード書き込み→reg 0x05=0xa0→チューナー直接 I2C の確認→末尾の 9B 呼び出し、
+両チューナー分）のあと、フィルタ経路（0x04 読み→0x09→約 150 ms 待機→
+0x05×3→BULK 読み開始→初回 BULK のあとに 0x06）で始める。
+40B コマンドブロックの周期処理は、可変部 29B の生成規則が未確定のため
+観測のみで、能動的な周期書き込みは行わない（NOTES.md 参照）。
 
 出力は TS の 188 バイトパケットで、0x47 同期で区切り合わせをしている。
 DES を外したあとの TS は、放送のスクランブル（ARIB STD-B25）がかかったままである。
@@ -119,7 +137,7 @@ rechz2w card
 ### seed
 
 ```
-rechz2w seed --input2 HEX --tgt39 HEX|auto [--row all|table1:1|table1:63|table2:1|table2:63]
+rechz2w seed [--input2 HEX] [--tgt39 HEX|auto] [--row all|table1:1|table1:63|table2:1|table2:63]
 ```
 
 BDA ドライバーの解除シードを、ホスト側で計算して表示する。
@@ -130,18 +148,15 @@ Go への移植で、出力は Python の `seed` と同じ形
 `--tgt39 auto` のときだけデバイスを開く（GetCusInfo の 58 バイトから
 target+0x3e39 を読む）。それ以外はデバイスにアクセスしない。
 
-- `--input2`：32B 入力の後半 16B（32 hex 文字）。
-  確実な入手経路は、ベンダーアプリが実際に解除するときの USB キャプチャで、
-  KSPROPERTY Set Id 9 に渡される 32 バイトの後半を読むこと。
-  候補として、プロパティ Get Id 14 の出力 16 バイトがある
-  （RANDOM_SEED_ANALYSIS.md §2.2。**未確認の推論**で、digest2 の入力として
-  使う候補というだけで、確かめられていない）。
-- `--tgt39`：target+0x3e39 の 8B（16 hex 文字）。`auto` ならデバイスの
+- `--input2`：32B 入力の後半 16B（32 hex 文字）。既定は `01..10`
+  （mAgicTV 起動時の USB キャプチャで確かめた値）。
+- `--tgt39`：target+0x3e39 の 8B（16 hex 文字）。既定は
+  `00000000000003ff`（同キャプチャで確かめた値）。`auto` ならデバイスの
   GetCusInfo（要求 0x0c、58 バイト）のオフセット 0x31–0x38 から読む。
 
-計算したシードが本物かどうかは、USB キャプチャで得た観測シード
-（ガード付き書き込み 0x1c で送られる 16 バイト）との比較でしか
-確かめられない。まだ実機での検証はない。
+既定値で計算した table2:1 のシードは、キャプチャで観測されたシード
+（1605a7aec9e69279baede5ec63bcc8e6）と一致する。
+計算したシードが観測シードと一致した場合は、その旨を表示する。
 
 ## ファームウェア
 
@@ -164,7 +179,7 @@ maimainoue/px4_drv の `docs/devices/hz2w.md` にも、ファームウェアの�
    （27ch は HZ2W でロックの再現が確認されているチャンネル。受信できる
    チャンネルに合わせて変えること。）
 5. `./rechz2w record --channel 27 --out /tmp/test.ts` で、TS が流れるか確認する。
-   パケットが 0 個のときは、`--seed b` や `--reg05 80` / `--reg05 20` を試す。
+   パケットが 0 個のときは、`--seed c` や `--seed calc`、`--reg05 80` / `--reg05 20` を試す。
    流れた TS は、188 バイト・0x47 同期であることと、
    `ffprobe` などで中身が見えることを確認する。
 

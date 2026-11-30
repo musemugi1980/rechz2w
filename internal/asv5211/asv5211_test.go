@@ -186,3 +186,168 @@ func TestRegWriteLength(t *testing.T) {
 		t.Fatalf("RegWrite の転送が違う: req=%#02x val=%#04x idx=%#04x len=%d", c.Request, c.Value, c.Index, len(c.Data))
 	}
 }
+
+func TestFilterTableRead(t *testing.T) {
+	// 要求 0x04 は wLength 66（状態＋65 バイトの表）で送る。
+	mock := &usbfs.Mock{}
+	b := New(mock)
+	table, err := b.FilterTableRead(1)
+	if err != nil {
+		t.Fatalf("FilterTableRead: %v", err)
+	}
+	if len(table) != 65 {
+		t.Fatalf("フィルタ表は 65 バイトのはずが %d バイト", len(table))
+	}
+	if len(mock.Calls) != 1 {
+		t.Fatalf("制御転送は 1 回のはずが %d 回", len(mock.Calls))
+	}
+	c := mock.Calls[0]
+	if c.Request != ReqFilterRead || c.Value != 0x0080 || c.Index != 0 || len(c.Data) != 66 {
+		t.Fatalf("FilterTableRead の転送が違う: req=%#02x val=%#04x idx=%#04x len=%d", c.Request, c.Value, c.Index, len(c.Data))
+	}
+}
+
+func TestFilterWriteIndexed(t *testing.T) {
+	// 要求 0x05 は wLength 3（状態＋2 バイトの反響）で送る。
+	mock := &usbfs.Mock{}
+	b := New(mock)
+	resp, err := b.FilterWriteIndexed(0x41, 0x1f, 0x00ff)
+	if err != nil {
+		t.Fatalf("FilterWriteIndexed: %v", err)
+	}
+	if len(resp) != 2 {
+		t.Fatalf("応答は 2 バイトのはずが %d バイト", len(resp))
+	}
+	if len(mock.Calls) != 1 {
+		t.Fatalf("制御転送は 1 回のはずが %d 回", len(mock.Calls))
+	}
+	c := mock.Calls[0]
+	if c.Request != ReqFilterWrite || c.Value != 0x1f41 || c.Index != 0x00ff || len(c.Data) != 3 {
+		t.Fatalf("FilterWriteIndexed の転送が違う: req=%#02x val=%#04x idx=%#04x len=%d", c.Request, c.Value, c.Index, len(c.Data))
+	}
+	// チューナー1 ではレジスタに 0x80 が立つ（0x41→0xc1、wValue=0x1fc1）。
+	resp, err = b.FilterWriteChannelIndexed(1, 0x41, 0x1f, 0x00ff)
+	if err != nil {
+		t.Fatalf("FilterWriteChannelIndexed: %v", err)
+	}
+	_ = resp
+	c = mock.Calls[1]
+	if c.Request != ReqFilterWrite || c.Value != 0x1fc1 || c.Index != 0x00ff {
+		t.Fatalf("FilterWriteChannelIndexed の転送が違う: req=%#02x val=%#04x idx=%#04x", c.Request, c.Value, c.Index)
+	}
+}
+
+func TestBlockWrite(t *testing.T) {
+	// IFS フレーム（5B）を書く。順序：0x02=長さ、0x38、0x3a、0x40〜、
+	// 0x00=0x0a。
+	nonce := make([]byte, 16)
+	for i := range nonce {
+		nonce[i] = byte(i)
+	}
+	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+		if c.Request == ReqNonce {
+			return append([]byte(nil), nonce...), nil
+		}
+		return []byte{1, 0}, nil
+	}}
+	b := New(mock)
+	data := []byte{0x00, 0x83, 0x80, 0x7f, 0x7c}
+	if err := b.BlockWrite(0x4a, data); err != nil {
+		t.Fatalf("BlockWrite: %v", err)
+	}
+	var got [][2]byte
+	for _, c := range mock.Calls {
+		if c.Request != ReqGuardedWrite {
+			continue
+		}
+		got = append(got, [2]byte{byte(c.Value >> 8), unguard(c.Index, nonce)})
+	}
+	want := [][2]byte{
+		{0x02, 0x05}, {0x38, 0x00}, {0x3a, 0x00},
+		{0x40, 0x00}, {0x41, 0x83}, {0x42, 0x80}, {0x43, 0x7f}, {0x44, 0x7c},
+		{0x00, 0x0a},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("ガード付き書き込みは %d 回のはずが %d 回: %v", len(want), len(got), got)
+	}
+	for i, w := range want {
+		if got[i] != w {
+			t.Fatalf("書き込み %d は reg %#02x=%#02x のはずが reg %#02x=%#02x", i, w[0], w[1], got[i][0], got[i][1])
+		}
+	}
+	// 空のデータと 255 バイトを超えるデータは弾く。
+	if err := b.BlockWrite(0x4a, nil); err == nil {
+		t.Fatalf("空のデータが通ってしまった")
+	}
+	if err := b.BlockWrite(0x4a, make([]byte, 256)); err == nil {
+		t.Fatalf("256 バイトが通ってしまった")
+	}
+}
+
+func TestReadResponse(t *testing.T) {
+	// ポーリング（0x39・0x03・0x04）が 0x81 を返し、0x40 から 29 バイト読む。
+	nonce := make([]byte, 16)
+	for i := range nonce {
+		nonce[i] = byte(i)
+	}
+	resp := make([]byte, 29)
+	for i := range resp {
+		resp[i] = byte(0x10 + i)
+	}
+	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+		if c.Request == ReqNonce {
+			return append([]byte(nil), nonce...), nil
+		}
+		if c.Request == ReqGuardedRead {
+			reg := byte(c.Value >> 8)
+			var v byte
+			switch reg {
+			case 0x39:
+				v = 0x00
+			case 0x03:
+				v = byte(len(resp))
+			case 0x04:
+				v = 0x81
+			default:
+				if reg >= 0x40 && int(reg-0x40) < len(resp) {
+					v = resp[reg-0x40]
+				}
+			}
+			// c = 0 として b1 = b2 = v ^ guard[0] ^ nonce[0]。
+			b2 := v ^ guardTable[0] ^ nonce[0]
+			return []byte{1, b2, b2}, nil
+		}
+		return []byte{1, 0}, nil
+	}}
+	b := New(mock)
+	got, err := b.ReadResponse(0x4a, 29)
+	if err != nil {
+		t.Fatalf("ReadResponse: %v", err)
+	}
+	if !bytes.Equal(got, resp) {
+		t.Fatalf("応答は % x のはずが % x", resp, got)
+	}
+	// 応答が期待より短ければエラー。
+	mock2 := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+		if c.Request == ReqNonce {
+			return append([]byte(nil), nonce...), nil
+		}
+		if c.Request == ReqGuardedRead {
+			reg := byte(c.Value >> 8)
+			var v byte
+			switch reg {
+			case 0x03:
+				v = 0x02
+			case 0x04:
+				v = 0x81
+			}
+			b2 := v ^ guardTable[0] ^ nonce[0]
+			return []byte{1, b2, b2}, nil
+		}
+		return []byte{1, 0}, nil
+	}}
+	b2 := New(mock2)
+	if _, err := b2.ReadResponse(0x4a, 29); err == nil {
+		t.Fatalf("短い応答が通ってしまった")
+	}
+}
