@@ -17,7 +17,7 @@
 // f[i] = bitrev8(seed[i])、g[j] = bitrev8(seed[15-j])。
 //
 // シード計算に乱数キーは要らない。乱数キー [0x15e5] は
-// テーブル照合のゲート（AES128(乱数キー, 行 XOR K1) == 入力[0:16]）に
+// テーブル照合のゲート（FUN_0001de94(行 XOR K1, 乱数キー) == 入力[0:16]）に
 // だけ使われ、digest1〜3 のどれにも入らない。
 // そのため Python 試作の randkey（MSVCRT の LCG 仮定）は移植しない。
 // H は AES-128 ベースの独自ハッシュで、標準 AES-128 暗号化ではない。
@@ -375,8 +375,9 @@ func Candidates(input2 [16]byte, tgt39 [8]byte, rows []string) ([]Candidate, err
 }
 
 // ---------------------------------------------------------------------------
-// 標準 AES-128 暗号化（0x1de94 相当）。テーブル照合のゲート確認用。
-// FIPS-197 テストベクタで検証する。H の AES とは別物。
+// 標準 AES-128 暗号化。0x1de94 ではない（2026-11-30 に実機の Get Id 14
+// 暗号文で確定）。FIPS-197 テストベクタでの確認用に残す。
+// ゲート確認には使わない。H の AES とは別物。
 // シード計算には使わない。
 // ---------------------------------------------------------------------------
 
@@ -406,8 +407,8 @@ func xtime(a byte) byte {
 }
 
 // AES128Encrypt は標準 AES-128 暗号化（1 ブロック）。
-// 解除関数のテーブル照合ゲート（AES128(乱数キー, 行 XOR K1) == 入力[0:16]）
-// で使うもの。シード計算には使わない。
+// FIPS-197 テストベクタでの確認用。0x1de94 ではない。
+// ゲート確認には Func1de94Forward を使う。
 func AES128Encrypt(key, plaintext [16]byte) [16]byte {
 	w := aesKeyExpansion(key)
 	// state は列優先：s[r + 4c] = plaintext[4c + r]。
@@ -466,14 +467,31 @@ func AES128Encrypt(key, plaintext [16]byte) [16]byte {
 	return out
 }
 
-// GateCheck はテーブル照合のゲート（解除関数 0x1d2de / 0x1d3e0）を
-// 確認する。AES128(randkey, row XOR K1) == input1 なら true。
+// Func1de94Forward は FUN_0001de94（VA 0x1de94）の順方向。
+// 標準 AES-128 暗号化ではない：chain10(plain XOR key) の最終ブロックを
+// LE パックしたもの（H の mode 0 本体と同じ構造）。
+// テーブル照合のゲート（解除関数 0x1d317 / 0x1d419）と Get Id 14 の
+// 暗号化（0x1e1ba）で使われる。
+func Func1de94Forward(plain, key [16]byte) [16]byte {
+	var tmp [16]byte
+	for i := 0; i < 16; i++ {
+		tmp[i] = plain[i] ^ key[i]
+	}
+	return blockBytes(chain10(tmp)[10])
+}
+
+// GateCheck はテーブル照合のゲート（解除関数 0x1d317 / 0x1d419）を
+// 確認する。FUN_0001de94(row XOR K1, randkey) == input1 なら true。
 // randkey は Get Id 13 で読める [0x15e5] の 16B。
+// ※ 2026-11-30 修正：0x1de94 は標準 AES-128 ではないため、
+//
+//	AES128Encrypt ではなく Func1de94Forward を使う。
+//
 // シード計算には使わない。
 func GateCheck(randkey, input1 [16]byte, row string) (bool, error) {
 	d1in, err := D1Input(row)
 	if err != nil {
 		return false, err
 	}
-	return AES128Encrypt(randkey, d1in) == input1, nil
+	return Func1de94Forward(d1in, randkey) == input1, nil
 }

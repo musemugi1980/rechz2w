@@ -139,6 +139,7 @@ func TestRconMatchesDriverExtracted(t *testing.T) {
 
 func TestAES128FIPS197(t *testing.T) {
 	// FIPS-197 の例：key 000102...0f、pt 00112233...ff -> 69c4e0d8...
+	// 標準 AES-128 の確認用。0x1de94 ではない（2026-11-30 に確定）。
 	key := mustBytes16(t, "000102030405060708090a0b0c0d0e0f")
 	pt := mustBytes16(t, "00112233445566778899aabbccddeeff")
 	got := AES128Encrypt(key, pt)
@@ -412,26 +413,59 @@ func TestSeedMatchesPython(t *testing.T) {
 	}
 }
 
-func TestGateCheck(t *testing.T) {
-	// Python の gate と同じ定義：AES128(randkey, row^K1) == input1。
-	// randkey = 0、input1 = AES128(0, d1in) なら MATCH するはず。
-	d1in, err := D1Input("table2:1")
-	if err != nil {
-		t.Fatalf("D1Input: %v", err)
+func TestFunc1de94Forward(t *testing.T) {
+	// 観測値（ユーザーが 2026-11-30 に hz2w_get1314.exe で実機から取得）。
+	randkey := mustBytes16(t, "c63db6168e47bd7789506e7dad4af40a")
+	cipher14 := mustBytes16(t, "05bba2dbf2f544ef97cd416d9c7f5305")
+	id14Key := mustBytes16(t, "fd1cef78d3694754abaa58bb624996ff")
+	plain14 := mustBytes16(t, "04bb052600000000000003fff7339214")
+	// 順方向：回収した平文 + 鍵 -> 観測した暗号文になること。
+	if got := Func1de94Forward(plain14, id14Key); got != cipher14 {
+		t.Fatalf("観測した Id 14 ベクトルが再現できない：%x", got)
 	}
-	input1 := AES128Encrypt([16]byte{}, d1in)
-	ok, err := GateCheck([16]byte{}, input1, "table2:1")
+	// 観測した乱数キーでの各行のゲート出力
+	// （Python func1de94/func1de94.py の独立実装による計算値と照合）。
+	want := map[string]string{
+		"table1:1":  "a86728e4de164fd6ae57ecdf6a4ee48e",
+		"table1:63": "03ce635c61941bcd0b98fe92fabecf73",
+		"table2:1":  "03b34c76c58d9303473bf5bf1c0febf5",
+		"table2:63": "a4cad0bab4828ef4f6040fc8f8327e7f",
+	}
+	for row, expect := range want {
+		d1in, err := D1Input(row)
+		if err != nil {
+			t.Fatalf("D1Input(%s): %v", row, err)
+		}
+		if got := Func1de94Forward(d1in, randkey); hex.EncodeToString(got[:]) != expect {
+			t.Fatalf("%s のゲート出力は %s のはずが %x", row, expect, got)
+		}
+	}
+}
+
+func TestGateCheck(t *testing.T) {
+	// 観測した乱数キー c63db616... での table2:1（ベンダーアプリの通常行）
+	// のゲート出力 03b34c76... が MATCH すること。
+	randkey := mustBytes16(t, "c63db6168e47bd7789506e7dad4af40a")
+	input1 := mustBytes16(t, "03b34c76c58d9303473bf5bf1c0febf5")
+	ok, err := GateCheck(randkey, input1, "table2:1")
 	if err != nil {
 		t.Fatalf("GateCheck: %v", err)
 	}
 	if !ok {
 		t.Fatalf("一致するはずのゲートが no match")
 	}
-	ok, err = GateCheck([16]byte{}, input1, "table1:1")
+	ok, err = GateCheck(randkey, input1, "table1:1")
 	if err != nil {
 		t.Fatalf("GateCheck: %v", err)
 	}
 	if ok {
 		t.Fatalf("違う行のゲートは no match のはず")
+	}
+	ok, err = GateCheck([16]byte{}, input1, "table2:1")
+	if err != nil {
+		t.Fatalf("GateCheck: %v", err)
+	}
+	if ok {
+		t.Fatalf("違う乱数キーのゲートは no match のはず")
 	}
 }

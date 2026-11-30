@@ -45,8 +45,9 @@ BDA ドライバーの解除シード計算を、Python 試作
 計算式は `seed[i] = (digest1[i] + digest2[i] + digest3[i]) & 0xff` で、
 H は AES-128 ベースの独自ハッシュ（mode 0/1）。
 Go 標準ライブラリの crypto/aes の暗号化は使わず、H のアルゴリズムを
-移植している。標準 AES-128 暗号化は、テーブル照合のゲート確認用にだけ
-移植してある（`seed.AES128Encrypt`）。
+移植している。FUN_0001de94（テーブル照合のゲート用）は
+`seed.Func1de94Forward` として移植してある（標準 AES-128 暗号化ではなく、
+chain10 の最終ブロック。`seed.AES128Encrypt` は FIPS-197 確認用に残す）。
 乱数キーはシード計算に要らないため、Python の randkey（MSVCRT の LCG 仮定）
 は移植していない。
 `rechz2w seed` は Python の `seed` と同じ出力を出し、プレースホルダ入力での
