@@ -174,6 +174,36 @@ func TestSectionAssemblerSplit(t *testing.T) {
 	}
 }
 
+func TestExtractorOnePacketPerFeed(t *testing.T) {
+	// 録画中の呼び出しと同じく、188 バイトのパケット 1 つずつ Feed する。
+	// Feed はチャンクの区切りに依存しないはずで、100 バイトずつ切る
+	// TestExtractorECM と同じ結果になることを確かめる。
+	ext := New()
+	stream := []byte{}
+	stream = append(stream, sectionPacket(0x0000, 0, buildPAT(0x0100))...)
+	stream = append(stream, tsPacket(0x1fff, false, 0, []byte{0x00, 0x01, 0x02})...)
+	stream = append(stream, sectionPacket(0x0100, 0, buildPMT(0x0900))...)
+	stream = append(stream, sectionPacket(0x0900, 0, buildECMSection(testECMPayload))...)
+	for i := 0; i < len(stream); i += PacketSize {
+		ext.Feed(stream[i : i+PacketSize])
+	}
+	ecm, ok := ext.Latest()
+	if !ok {
+		t.Fatalf("ECM が受け取れていない")
+	}
+	if !bytes.Equal(ecm, testECMPayload) {
+		t.Fatalf("ECM は % x のはずが % x", testECMPayload, ecm)
+	}
+	ecmPIDs := ext.ECMPIDs()
+	if len(ecmPIDs) != 1 || ecmPIDs[0] != 0x0900 {
+		t.Fatalf("ECM の PID は [0x0900] のはずが %#04x", ecmPIDs)
+	}
+	pmtPIDs := ext.PMTPIDs()
+	if len(pmtPIDs) != 1 || pmtPIDs[0] != 0x0100 {
+		t.Fatalf("PMT の PID は [0x0100] のはずが %#04x", pmtPIDs)
+	}
+}
+
 func TestExtractorECMSplitSection(t *testing.T) {
 	// 大きな PMT（40 ストリーム、222 バイト）を 2 パケットに分ける。
 	// 実際の TS では、セクションが分かれるときはパケットがセクションの
