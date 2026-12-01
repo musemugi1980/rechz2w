@@ -10,7 +10,7 @@
 // Package board は GV-MVP/HZ2W の基板の起動・状態維持・終了を扱う。
 //
 // 手順の概略：cold の機器にファームウェアを送って warm へ再列挙させ、
-// 起動時の GPIO を書き、ASIE5606 のリセットと版確認をし、
+// 起動時の GPIO を書き、両系統の ASIE5606 のリセットと版確認をし、
 // 機器が USB から消えないよう周期的な処理（keepalive）を回し続ける。
 // 閉じるときはベンダーのドライバーの閉じる手順を送ってから keepalive を止める。
 package board
@@ -209,7 +209,7 @@ func (b *Board) Open() (*CustomerInfo, error) {
 	if _, err := br.SysCtrlRead(0x0002); err != nil {
 		return nil, fmt.Errorf("要求 0x17: %w", err)
 	}
-	// ASIE5606 のリセットと版確認。
+	// 両系統の ASIE5606 のリセットと版確認。
 	if err := b.resetCardIC(); err != nil {
 		return nil, err
 	}
@@ -218,11 +218,25 @@ func (b *Board) Open() (*CustomerInfo, error) {
 	return info, nil
 }
 
-// resetCardIC は ASIE5606 のリセットのパルスを出し、レジスタ 0x09 を読んで
-// 版（0x06、B 版）を確認する。
+// resetCardIC は両系統の ASIE5606 のリセットのパルスを出し、レジスタ 0x09 を読んで
+// 版（0x06、B 版）を確認する。選んだチューナーだけでなく両方をリセットする。
+// 解除ラウンドは両方のカードにシードを書くため、選んでいない側のカードも
+// 起動時に起こしておかないと、ガード付き書き込みが状態 0x00 で失敗する
+// （解除を先にする順序では、選局の電源入れ直し・待ち時間がないため）。
 func (b *Board) resetCardIC() error {
+	for _, t := range []Tuner{0, 1} {
+		if err := b.resetOneCardIC(t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// resetOneCardIC は 1 系統の ASIE5606 のリセットのパルスを出し、レジスタ 0x09 を読んで
+// 版（0x06、B 版）を確認する。
+func (b *Board) resetOneCardIC(t Tuner) error {
 	br := b.bridge
-	mask := b.tuner.resetMask()
+	mask := t.resetMask()
 	for _, step := range []struct {
 		value uint8
 		wait  time.Duration
@@ -236,7 +250,7 @@ func (b *Board) resetCardIC() error {
 		}
 		b.sleep(step.wait)
 	}
-	v, ok, err := br.RegRead(b.tuner.cardAddr(), 0x09)
+	v, ok, err := br.RegRead(t.cardAddr(), 0x09)
 	if err != nil {
 		// 前回の閉じる手順の後の再オープンで、応答がないことがある（実機で毎回交互に起きた）。
 		// 主 GPIO を mask 0xd5 で 0→0xff にしてからリセットのパルスをやり直す。
@@ -245,7 +259,7 @@ func (b *Board) resetCardIC() error {
 				_ = br.GPIO(mask, v)
 				b.sleep(40 * time.Millisecond)
 			}
-			v, ok, err = br.RegRead(b.tuner.cardAddr(), 0x09)
+			v, ok, err = br.RegRead(t.cardAddr(), 0x09)
 		}
 	}
 	if err != nil {

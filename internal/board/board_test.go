@@ -28,8 +28,8 @@ func TestTunerAddresses(t *testing.T) {
 
 func TestOpenSequence(t *testing.T) {
 	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
-		if c.Request == asv5211.ReqRegRead && c.Value == 0x4a|0x09<<8 {
-			// ASIE5606 の版 0x06（B 版）。
+		if c.Request == asv5211.ReqRegRead && (c.Value == 0x4a|0x09<<8 || c.Value == 0x4c|0x09<<8) {
+			// ASIE5606 の版 0x06（B 版）。両系統とも。
 			return []byte{1, 0x06}, nil
 		}
 		if c.Request == asv5211.ReqCustomerInfo {
@@ -59,13 +59,14 @@ func TestOpenSequence(t *testing.T) {
 		t.Fatalf("GetCusInfo の USB ID は 04bb:0526 のはずが %04x:%04x", info.VendorID, info.Product)
 	}
 	// 転送の順序を確認する：起動時の GPIO（主・拡張）→ GetCusInfo → 0x17 →
-	// リセットのパルス（ff・00・ff）→ 版の読み出し。
+	// リセットのパルス（ff・00・ff）→ 版の読み出し。両系統分（0x4a、0x4c）。
 	var reqs []byte
 	for _, c := range mock.Calls {
 		reqs = append(reqs, c.Request)
 	}
 	want := []byte{
 		asv5211.ReqGPIO, asv5211.ReqGPIOEx, asv5211.ReqCustomerInfo, asv5211.ReqSysCtrlRead,
+		asv5211.ReqGPIO, asv5211.ReqGPIO, asv5211.ReqGPIO, asv5211.ReqRegRead,
 		asv5211.ReqGPIO, asv5211.ReqGPIO, asv5211.ReqGPIO, asv5211.ReqRegRead,
 	}
 	if len(reqs) < len(want) {
@@ -82,6 +83,60 @@ func TestOpenSequence(t *testing.T) {
 	}
 	if mock.Calls[1].Value != 0x0d|0x02<<8 {
 		t.Fatalf("拡張 GPIO は値 0x0d mask 0x02（wValue %#04x）のはずが %#04x", 0x0d|0x02<<8, mock.Calls[1].Value)
+	}
+}
+
+func TestOpenResetsBothCards(t *testing.T) {
+	// 選んだチューナーによらず、開くときに両系統のカードをリセットすること。
+	for _, tuner := range []Tuner{0, 1} {
+		mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+			if c.Request == asv5211.ReqRegRead && (c.Value == 0x4a|0x09<<8 || c.Value == 0x4c|0x09<<8) {
+				return []byte{1, 0x06}, nil
+			}
+			out := make([]byte, len(c.Data))
+			if len(out) > 0 {
+				out[0] = 1
+			}
+			return out, nil
+		}}
+		b := &Board{bridge: asv5211.New(mock), tuner: tuner, Log: io.Discard, Sleep: func(time.Duration) {}}
+		if _, err := b.Open(); err != nil {
+			t.Fatalf("チューナー %d の Open: %v", tuner, err)
+		}
+		if err := b.Close(); err != nil {
+			t.Fatalf("チューナー %d の Close: %v", tuner, err)
+		}
+		// リセットのパルスは GPIO の wValue = 値 | mask<<8。mask 0x11 が 0x4a 側、
+		// mask 0x80 が 0x4c 側で、それぞれ値 ff・00・ff の順に送られること。
+		var pulses [2][]uint8
+		var reads []uint16
+		for _, c := range mock.Calls {
+			if c.Request == asv5211.ReqGPIO {
+				switch uint8(c.Value >> 8) {
+				case 0x11:
+					pulses[0] = append(pulses[0], uint8(c.Value))
+				case 0x80:
+					pulses[1] = append(pulses[1], uint8(c.Value))
+				}
+			}
+			if c.Request == asv5211.ReqRegRead && c.Value>>8 == 0x09 {
+				reads = append(reads, c.Value)
+			}
+		}
+		for i, want := range [][]uint8{{0xff, 0x00, 0xff}, {0xff, 0x00, 0xff}} {
+			if len(pulses[i]) != len(want) {
+				t.Fatalf("チューナー %d：カード %d のリセットのパルスは %v のはずが %v", tuner, i, want, pulses[i])
+			}
+			for j, v := range want {
+				if pulses[i][j] != v {
+					t.Fatalf("チューナー %d：カード %d のリセットのパルス %d は %#02x のはずが %#02x", tuner, i, j, v, pulses[i][j])
+				}
+			}
+		}
+		// 版の読み出しは 0x4a（0x094a）のあと 0x4c（0x094c）の順。
+		if len(reads) != 2 || reads[0] != 0x4a|0x09<<8 || reads[1] != 0x4c|0x09<<8 {
+			t.Fatalf("チューナー %d：版の読み出しは [0x094a 0x094c] のはずが %x", tuner, reads)
+		}
 	}
 }
 
@@ -104,7 +159,7 @@ func TestOpenRejectsWrongRevision(t *testing.T) {
 
 func TestCloseSequence(t *testing.T) {
 	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
-		if c.Request == asv5211.ReqRegRead && c.Value == 0x4a|0x09<<8 {
+		if c.Request == asv5211.ReqRegRead && (c.Value == 0x4a|0x09<<8 || c.Value == 0x4c|0x09<<8) {
 			return []byte{1, 0x06}, nil
 		}
 		out := make([]byte, len(c.Data))
