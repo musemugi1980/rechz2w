@@ -807,6 +807,10 @@ func (x *CWExchanger) ExchangeNow() {
 // Run は、ctx が止まるまで ECM→CW の交換をくり返す。
 // すぐに 1 回交換してから、Interval ごとにくり返す。
 // ECM がまだ来ていない、または前回と変わっていないときは送らない。
+// 最初の CW が取れるまでは短い間隔（200 ms）で調べる。
+// ECM は録画の開始直後に現れるが、2 秒ごとのティックだけだと
+// 最初の CW まで最大 2 秒かかり、そのあいだのパケットが
+// スクランブルされたままになる。CW が取れたら通常の間隔にする。
 func (x *CWExchanger) Run(ctx context.Context) {
 	if x.Interval <= 0 {
 		x.Interval = 2 * time.Second
@@ -815,16 +819,21 @@ func (x *CWExchanger) Run(ctx context.Context) {
 	if log == nil {
 		log = io.Discard
 	}
-	// すぐに 1 回、そのあと Interval ごとに。
-	ticker := time.NewTicker(x.Interval)
-	defer ticker.Stop()
+	// すぐに 1 回、そのあと短い間隔で。最初の CW が取れたら通常の間隔に。
 	x.exchangeOnce(log)
+	interval := 200 * time.Millisecond
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			x.exchangeOnce(log)
+			if _, ok := x.LatestCW(); ok && interval != x.Interval {
+				interval = x.Interval
+				ticker.Reset(interval)
+			}
 		}
 	}
 }

@@ -215,13 +215,27 @@ func tgt39FromInfo(info *board.CustomerInfo) ([8]byte, error) {
 // ecmFeedWriter は、TS をファイルに書くと同時に ECM の抽出器に流す。
 // 録画の受信ループは、そろった 188 バイトのパケットをここに書く。
 // 抽出器は PAT→PMT→CA 記述子から ECM の PID を見つけ、最新の ECM を持つ。
+// ready が nil でなければ、ready() が真になるまでファイルには書かない
+// （抽出器には常に流す）。MULTI2 復号があるときは、最初の CW が取れる
+// まで書き出さない。CW が無いパケットをファイルに入れると、
+// スクランブルされたまま PES に混ざり、MPEG-2 のシーケンスヘッダや
+// H.264 の SPS/PPS を壊して復号できなくなる。ready() は、有限の時間で
+// 真になること（CW が来なくても書き出しを始める）。
+// dropped は、書き出さなかったパケットの数。
 type ecmFeedWriter struct {
 	w   io.Writer
 	ext *ecm.Extractor
+
+	ready   func() bool
+	dropped int
 }
 
 func (e *ecmFeedWriter) Write(p []byte) (int, error) {
 	e.ext.Feed(p)
+	if e.ready != nil && !e.ready() {
+		e.dropped++
+		return len(p), nil
+	}
 	return e.w.Write(p)
 }
 
@@ -237,9 +251,16 @@ func (e *ecmFeedWriter) Write(p []byte) (int, error) {
 // 流しても、抽出器は冪等（PAT・PMT は初回だけ記録し、ECM は変わった
 // ときだけ更新する）なので害はない。cipher が nil（--seed calc など、
 // DES 復号なし）のときは ECM が読めないので何もしない。
-func feedPreToExtractor(pre [][]byte, cipher *stream.StreamCipher, ext *ecm.Extractor) {
+// 戻り値は、流したパケットの数と、ECM が見つかったかどうか。
+// ただしロック待ちはごく短い（ロックは選局のあとにほぼ取れているため、
+// WaitLock は初回のポーリングで返る）うえ、機器はロック後にやっと TS を
+// 流し始める（初回 BULK は 51B）ため、pre には ECM が入っていないことが
+// 多い（2026-12-01 18:36 の実機で確認）。その場合は、ECM は録画の開始後に
+// ライブから見つけることになり、最初の CW まではファイルへの書き出しを
+// 待つ（ecmFeedWriter の ready）。
+func feedPreToExtractor(pre [][]byte, cipher *stream.StreamCipher, ext *ecm.Extractor) (packets int, ecmFound bool) {
 	if cipher == nil {
-		return
+		return 0, false
 	}
 	aligner := &stream.Aligner{}
 	tmp := make([]byte, stream.PacketSize)
@@ -247,8 +268,11 @@ func feedPreToExtractor(pre [][]byte, cipher *stream.StreamCipher, ext *ecm.Extr
 		for _, p := range aligner.Feed(chunk) {
 			cipher.DecryptPacket(tmp, p)
 			ext.Feed(tmp)
+			packets++
 		}
 	}
+	_, ecmFound = ext.Latest()
+	return packets, ecmFound
 }
 
 // startCWExchange は、録画中の ECM→CW の交換を別のゴルーチンで始める。
@@ -602,7 +626,19 @@ func runRecord(args []string) error {
 	// pre のチャンクを抽出器に先に流し、ECM を早めに見つける。
 	// こうしないと、最初の CW が取れるまで（最大 2 秒）パケットが
 	// スクランブルされたまま PES に混ざる。
-	feedPreToExtractor(pre, cipher, ext)
+	// ただし pre には ECM が入っていないことが多い（上の
+	// feedPreToExtractor の注記を参照）。pre の大きさと ECM の有無を
+	// ログに出し、次回の試行で確かめられるようにする。
+	prePackets, preECM := feedPreToExtractor(pre, cipher, ext)
+	preBytes := 0
+	for _, c := range pre {
+		preBytes += len(c)
+	}
+	preECMStr := "見つからなかった"
+	if preECM {
+		preECMStr = "見つかった"
+	}
+	fmt.Fprintf(os.Stderr, "ロック待ちのあいだの pre チャンク：%d 個、%d バイト、%d パケット。ECM は%s。\n", len(pre), preBytes, prePackets, preECMStr)
 	// INT（90 30）でシステム鍵と CBC 初期値を取る。CW 交換のゴルーチンを
 	// 始める前に送る。GetSystemKey は、カードの期待する N(S) で INT を送り、
 	// カウンタを CW 交換の最初の ECM に合う値に残す（成功すれば N(S)=1、
@@ -629,6 +665,19 @@ func runRecord(args []string) error {
 	if sysKey != nil && exchanger != nil {
 		m2 = stream.NewMulti2Decryptor(sysKey.SystemKey[:], sysKey.InitCBC[:], exchanger.LatestCW)
 		m2.Log = os.Stderr
+		// 最初の CW が取れるまで、ファイルへの書き出しを待つ。
+		// CW が無いパケットをファイルに入れると、スクランブルされた
+		// まま PES に混ざって復号できなくなる。DES 復号が無いときは
+		// ECM が読めず CW は来ないので、待たない（--seed c、--no-des）。
+		// 5 秒たっても CW が来なければ、書き出しを始める
+		// （CW 交換の故障で空のファイルにならないように）。
+		if cipher != nil {
+			deadline := time.Now().Add(5 * time.Second)
+			outWriter.ready = func() bool {
+				_, ok := exchanger.LatestCW()
+				return ok || time.Now().After(deadline)
+			}
+		}
 	}
 	// 受信の窓（--duration）は、ロック待ちのあとから数える。
 	// ロック待ちのあいだに届いたチャンク（pre）は、窓の最初に流す。
@@ -637,6 +686,9 @@ func runRecord(args []string) error {
 	stopCWExchange()
 	if err != nil {
 		return err
+	}
+	if outWriter.dropped > 0 {
+		fmt.Fprintf(os.Stderr, "最初の CW が来る前の %d パケットは書き出さなかった（スクランブルされたままになるため）。\n", outWriter.dropped)
 	}
 	stats := bulk.Stats()
 	fmt.Printf("受信：%d パケット、%d バイト → %s\n", packets, n, *out)

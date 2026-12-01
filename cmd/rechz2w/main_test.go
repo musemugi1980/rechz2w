@@ -111,6 +111,22 @@ func testSectionPacket(pid uint16, cc int, sec []byte) []byte {
 	return testTSPacket(pid, true, cc, payload)
 }
 
+// testECMClearTS は、合成 TS（平文）と、その中の ECM ペイロード（30B）を返す。
+// PAT → PMT（ECM PID 0x0901）→ ECM セクションの順。
+// ECM ペイロードは、mAgicTV 起動時キャプチャの 40B ブロック #0 のもの
+// （30B、`00 1e 01` で始まる）。
+func testECMClearTS() (clear []byte, payload []byte) {
+	payload = []byte{
+		0x00, 0x1e, 0x01, 0x73, 0x67, 0x0c, 0x46, 0xbe, 0xa9, 0x07,
+		0x85, 0x2f, 0x5f, 0xec, 0x14, 0xac, 0x5f, 0xc9, 0xa4, 0xde,
+		0x66, 0x97, 0x86, 0x63, 0x7b, 0xde, 0xdb, 0xe0, 0x45, 0xa7,
+	}
+	clear = append(clear, testSectionPacket(0x0000, 0, testBuildPAT(0x0100))...)
+	clear = append(clear, testSectionPacket(0x0100, 0, testBuildPMT(0x0901))...)
+	clear = append(clear, testSectionPacket(0x0901, 0, testBuildECMSection(payload))...)
+	return clear, payload
+}
+
 func TestFeedPreToExtractor(t *testing.T) {
 	// CRC の検査値（"123456789" → 0x0376e6e7）。ここが違うと、
 	// あとのセクションがすべて CRC 不一致で弾かれる。
@@ -118,17 +134,7 @@ func TestFeedPreToExtractor(t *testing.T) {
 		t.Fatalf("CRC32/MPEG の検査値が 0x0376e6e7 のはずが %#08x", got)
 	}
 	// 合成 TS（平文）: PAT → PMT（ECM PID 0x0901）→ ECM セクション。
-	// ECM ペイロードは、mAgicTV 起動時キャプチャの 40B ブロック #0 のもの
-	// （30B、`00 1e 01` で始まる）。
-	payload := []byte{
-		0x00, 0x1e, 0x01, 0x73, 0x67, 0x0c, 0x46, 0xbe, 0xa9, 0x07,
-		0x85, 0x2f, 0x5f, 0xec, 0x14, 0xac, 0x5f, 0xc9, 0xa4, 0xde,
-		0x66, 0x97, 0x86, 0x63, 0x7b, 0xde, 0xdb, 0xe0, 0x45, 0xa7,
-	}
-	clear := []byte{}
-	clear = append(clear, testSectionPacket(0x0000, 0, testBuildPAT(0x0100))...)
-	clear = append(clear, testSectionPacket(0x0100, 0, testBuildPMT(0x0901))...)
-	clear = append(clear, testSectionPacket(0x0901, 0, testBuildECMSection(payload))...)
+	clear, payload := testECMClearTS()
 	// --seed b の DES で暗号化し、pre チャンク（100 バイトずつ）に切る。
 	cipher, err := stream.ZeroSeedCipher()
 	if err != nil {
@@ -147,7 +153,10 @@ func TestFeedPreToExtractor(t *testing.T) {
 		pre = append(pre, enc[i:end])
 	}
 	ext := ecm.New()
-	feedPreToExtractor(pre, cipher, ext)
+	packets, ecmFound := feedPreToExtractor(pre, cipher, ext)
+	if packets != 3 || !ecmFound {
+		t.Fatalf("pre-feed は 3 パケット・ECM ありのはずが %d パケット・ECM %v", packets, ecmFound)
+	}
 	got, ok := ext.Latest()
 	if !ok {
 		t.Fatalf("pre チャンクを先に流したのに ECM が受け取れていない")
@@ -157,7 +166,10 @@ func TestFeedPreToExtractor(t *testing.T) {
 	}
 	// cipher が nil（--seed calc と同じ）なら何もしない。
 	ext2 := ecm.New()
-	feedPreToExtractor(pre, nil, ext2)
+	n2, ecm2 := feedPreToExtractor(pre, nil, ext2)
+	if n2 != 0 || ecm2 {
+		t.Fatalf("cipher が nil なのに %d パケット・ECM %v", n2, ecm2)
+	}
 	if _, ok := ext2.Latest(); ok {
 		t.Fatalf("cipher が nil なのに ECM が見つかった")
 	}
@@ -167,5 +179,60 @@ func TestFeedPreToExtractor(t *testing.T) {
 	got2, ok := ext.Latest()
 	if !ok || !bytes.Equal(got2, payload) {
 		t.Fatalf("再送のあと ECM が変わった：% x（%v）", got2, ok)
+	}
+}
+
+func TestECMFeedWriterGate(t *testing.T) {
+	// ecmFeedWriter は、ready() が真になるまでファイルには書かない
+	// （抽出器には常に流す）。最初の CW が取れるまで、スクランブル
+	// されたままのパケットをファイルに入れないためのもの。
+	// 合成 TS（平文）: PAT → PMT（ECM PID 0x0901）→ ECM セクション。
+	clear, payload := testECMClearTS()
+	var buf bytes.Buffer
+	ext := ecm.New()
+	ready := false
+	w := &ecmFeedWriter{w: &buf, ext: ext, ready: func() bool { return ready }}
+	// ready が偽のあいだは、ファイルには何も書かないが、
+	// 抽出器には流れる（ECM が見つかる）。dropped が増える。
+	for i := 0; i < len(clear); i += stream.PacketSize {
+		if _, err := w.Write(clear[i : i+stream.PacketSize]); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("ready が偽なのに %d バイト書かれた", buf.Len())
+	}
+	if w.dropped != 3 {
+		t.Fatalf("書き出さなかったパケットは 3 個のはずが %d 個", w.dropped)
+	}
+	got, ok := ext.Latest()
+	if !ok || !bytes.Equal(got, payload) {
+		t.Fatalf("抽出器に ECM が届いていない：% x（%v）", got, ok)
+	}
+	// ready が真になれば、書く。
+	ready = true
+	for i := 0; i < len(clear); i += stream.PacketSize {
+		if _, err := w.Write(clear[i : i+stream.PacketSize]); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+	}
+	if buf.Len() != len(clear) {
+		t.Fatalf("ready が真のあと %d バイト書かれるはずが %d バイト", len(clear), buf.Len())
+	}
+	if w.dropped != 3 {
+		t.Fatalf("ready が真のあと dropped が増えた：%d", w.dropped)
+	}
+	// ready が nil なら常に書く。
+	var buf2 bytes.Buffer
+	ext2 := ecm.New()
+	w2 := &ecmFeedWriter{w: &buf2, ext: ext2}
+	if _, err := w2.Write(clear[:stream.PacketSize]); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if buf2.Len() != stream.PacketSize {
+		t.Fatalf("ready が nil なのに書かれていない：%d バイト", buf2.Len())
+	}
+	if w2.dropped != 0 {
+		t.Fatalf("ready が nil なのに dropped が %d", w2.dropped)
 	}
 }
