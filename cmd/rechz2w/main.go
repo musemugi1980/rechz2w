@@ -41,7 +41,7 @@ const usage = `rechz2w — GV-MVP/HZ2W の地上波の録画を試す開発用�
 コマンド:
   probe   ファームウェア送信→基板の起動→基板情報→カード検出・ATR を表示する。
   tune    選局→ロック待ち→C/N を表示する。
-  record  選局→ストリーム開始→指定秒数受信→TS ファイルへ書き出す。
+  record  初期化→解除→選局・ロック→フィルタ経路→指定秒数受信→TS ファイルへ書き出す。
           ストリーム開始は実機未検証の実験的機能。
   card    カード情報の問い合わせと ATR を表示する。
   seed    解除シードをホスト側で計算して表示する（デバイスは --tgt39 auto のときだけ使う）。
@@ -209,16 +209,23 @@ func tgt39FromInfo(info *board.CustomerInfo) ([8]byte, error) {
 	return out, nil
 }
 
-// tuneFrontend は、復調器の初期化と選局とロック待ちをする。
-func tuneFrontend(b *board.Board, ff *freqFlags, skipDemodInit bool, lockTimeout time.Duration) (float64, error) {
-	hz, err := ff.freqHz()
-	if err != nil {
-		return 0, err
-	}
+// initFrontend は、復調器の初期化だけをする（選局はまだしない）。
+// ベンダーの順序では解除ラウンドが選局より前に来るため、
+// record では init → 解除 → 選局の順にする。
+func initFrontend(b *board.Board, skipDemodInit bool) (*frontend.Frontend, error) {
 	f := frontend.New(b.Bridge(), b.Tuner().DemodAddr())
 	f.SkipDemodInit = skipDemodInit
 	f.Log = os.Stderr
 	if err := f.Init(); err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+// tuneAndLock は、選局とロック待ちと C/N の表示をする。
+func tuneAndLock(f *frontend.Frontend, ff *freqFlags, lockTimeout time.Duration) (float64, error) {
+	hz, err := ff.freqHz()
+	if err != nil {
 		return 0, err
 	}
 	fmt.Fprintf(os.Stderr, "%d Hz に選局する…\n", hz)
@@ -236,6 +243,15 @@ func tuneFrontend(b *board.Board, ff *freqFlags, skipDemodInit bool, lockTimeout
 	}
 	fmt.Fprintf(os.Stderr, "C/N: %.2f dB（生値 %d）。\n", db, raw)
 	return db, nil
+}
+
+// tuneFrontend は、復調器の初期化と選局とロック待ちをする。
+func tuneFrontend(b *board.Board, ff *freqFlags, skipDemodInit bool, lockTimeout time.Duration) (float64, error) {
+	f, err := initFrontend(b, skipDemodInit)
+	if err != nil {
+		return 0, err
+	}
+	return tuneAndLock(f, ff, lockTimeout)
 }
 
 func runProbe(args []string) error {
@@ -344,7 +360,11 @@ func runRecord(args []string) error {
 		return err
 	}
 	defer b.Close()
-	if _, err := tuneFrontend(b, &ff, *skipDemodInit, 30*time.Second); err != nil {
+	// ベンダーの順序（mAgicTV キャプチャ）：復調器の初期化（125s より前）→
+	// 解除ラウンド（125s）→選局・ロック（174s）→フィルタ経路（174.939s）。
+	// 以前の選局→解除の順では、ロックは取れても TS が 0 パケットだった。
+	fe, err := initFrontend(b, *skipDemodInit)
+	if err != nil {
 		return err
 	}
 	starter := stream.NewStarter(b.Bridge(), b.Tuner().CardAddr())
@@ -356,13 +376,22 @@ func runRecord(args []string) error {
 	starter.CardAddrs = []byte{board.Tuner(0).CardAddr(), board.Tuner(1).CardAddr()}
 	fmt.Fprintln(os.Stderr, "注意：ストリーム開始は実機未検証の実験的機能。TS が流れないことがある。")
 	if calc {
-		return runRecordCalc(b, info, starter, calcInput2, *tgt39Hex, *trialSec, *durationSec, *out)
+		return runRecordCalc(b, info, fe, &ff, starter, calcInput2, *tgt39Hex, *trialSec, *durationSec, *out)
 	}
 	seed, err := stream.LookupSeed(*seedName)
 	if err != nil {
 		return err
 	}
-	if err := starter.Start(seed); err != nil {
+	// 解除ラウンド（選局の前に行う）。
+	if err := starter.Unlock(seed); err != nil {
+		return err
+	}
+	// 選局・ロック待ち。
+	if _, err := tuneAndLock(fe, &ff, 30*time.Second); err != nil {
+		return err
+	}
+	// フィルタ経路（選局・ロックのあと）。
+	if err := starter.FilterPathStart(); err != nil {
 		return err
 	}
 	defer starter.Stop()
@@ -405,7 +434,7 @@ func runRecord(args []string) error {
 // 計算シードに対する DES 鍵の導出関数（DTV_5606B2_KeyTransfer1/2）は
 // どのコードにも無く、導出できないため、試行も本番も DES 復号なし
 // （生パケットのまま）で録画する。
-func runRecordCalc(b *board.Board, info *board.CustomerInfo, starter *stream.Starter, input2 [16]byte, tgt39Flag string, trialSec, durationSec int, out string) error {
+func runRecordCalc(b *board.Board, info *board.CustomerInfo, fe *frontend.Frontend, ff *freqFlags, starter *stream.Starter, input2 [16]byte, tgt39Flag string, trialSec, durationSec int, out string) error {
 	var tgt39 [8]byte
 	if tgt39Flag == "" || tgt39Flag == "auto" {
 		t, err := tgt39FromInfo(info)
@@ -436,7 +465,13 @@ func runRecordCalc(b *board.Board, info *board.CustomerInfo, starter *stream.Sta
 		})
 	}
 	fmt.Fprintln(os.Stderr, "計算シードの 4 候補を順に試す（table2:1、table1:1、table2:63、table1:63）。DES 復号なしでパケットの数だけ数える。")
-	winner, results := stream.TrySeeds(starter, stream.DeviceStreamSource{Dev: b.Device()}, b.Tuner().BulkEndpoint(), trialSeeds, time.Duration(trialSec)*time.Second, os.Stderr)
+	// 試行もベンダーの順序（解除→選局→フィルタ経路）で行う。
+	// 解除のあと・フィルタ経路の前に選局を挟む。
+	tune := func() error {
+		_, err := tuneAndLock(fe, ff, 30*time.Second)
+		return err
+	}
+	winner, results := stream.TrySeeds(starter, stream.DeviceStreamSource{Dev: b.Device()}, b.Tuner().BulkEndpoint(), trialSeeds, time.Duration(trialSec)*time.Second, os.Stderr, tune)
 	if winner == nil {
 		fmt.Fprintln(os.Stderr, "どの候補でもパケットが流れなかった。候補ごとの結果：")
 		for _, r := range results {
@@ -449,7 +484,14 @@ func runRecordCalc(b *board.Board, info *board.CustomerInfo, starter *stream.Sta
 		return nil
 	}
 	fmt.Fprintf(os.Stderr, "候補 %s でパケットが流れた。この候補で本番の録画をする（DES 復号なし）。\n", winner.Name)
-	if err := starter.Start(*winner); err != nil {
+	// 本番もベンダーの順序（解除→選局→フィルタ経路）で始める。
+	if err := starter.Unlock(*winner); err != nil {
+		return err
+	}
+	if _, err := tuneAndLock(fe, ff, 30*time.Second); err != nil {
+		return err
+	}
+	if err := starter.FilterPathStart(); err != nil {
 		return err
 	}
 	defer starter.Stop()

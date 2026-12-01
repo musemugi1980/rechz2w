@@ -186,7 +186,14 @@ func (f *Frontend) Init() error {
 			return fmt.Errorf("チューナー初期化（0x%02x）: %w", kv[0], err)
 		}
 	}
-	if err := f.demodWrite(0x1c, 0x2a); err != nil {
+	// 初期化の最後の 0x1c 書き込みは系統で違う（mAgicTV キャプチャ：
+	// 0x30 は 0x1c=0x2a（122.575s）、0x34 は 0x1c=0x3a（123.145s、125.242s）。
+	// 初期化表の 8 行目は 0x1c=0x3a なので、0x34 は同じ値の再書き込みになる。
+	init1C := byte(0x2a)
+	if f.DemodAddr == 0x34 {
+		init1C = 0x3a
+	}
+	if err := f.demodWrite(reg1C, init1C); err != nil {
 		return err
 	}
 	if err := f.tunerWrite(0x10, 0x40); err != nil {

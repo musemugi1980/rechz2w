@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"rechz2w/internal/asv5211"
+	"rechz2w/internal/frontend"
 	"rechz2w/internal/seed"
 	"rechz2w/internal/usbfs"
 )
@@ -456,6 +457,28 @@ func packetOf(fill byte) []byte {
 	return p
 }
 
+// recordingTune は TrySeeds の選局フックの試験用。呼ばれるたびに、
+// その時点のガード付き書き込み数と 0x04 の読み出し数を記録する。
+// 解除のあと・フィルタ経路の前に呼ばれていれば、
+// ガード付きは 54 回×試行回数、0x04 は試行回数-1 回になっているはず
+// （1 試行の Unlock はガード付き 54 回、フィルタ経路は 0x04 を 1 回）。
+func recordingTune(mock *usbfs.Mock) (func() error, *[][2]int) {
+	checks := new([][2]int)
+	return func() error {
+		g, f := 0, 0
+		for _, c := range mock.Calls {
+			if c.Request == asv5211.ReqGuardedWrite {
+				g++
+			}
+			if c.Request == asv5211.ReqFilterRead {
+				f++
+			}
+		}
+		*checks = append(*checks, [2]int{g, f})
+		return nil
+	}, checks
+}
+
 func TestTrySeeds(t *testing.T) {
 	// 0x1a の nonce は固定の値を返す。
 	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
@@ -484,7 +507,8 @@ func TestTrySeeds(t *testing.T) {
 		{Name: "calc:table2:63", Seed: [16]byte{0x03}},
 	}
 	var log bytes.Buffer
-	winner, results := TrySeeds(starter, src, 0x81, seeds, 5*time.Second, &log)
+	tune, tuneChecks := recordingTune(mock)
+	winner, results := TrySeeds(starter, src, 0x81, seeds, 5*time.Second, &log, tune)
 	if winner == nil {
 		t.Fatalf("2 個目の候補でパケットが流れたはず")
 	}
@@ -493,6 +517,17 @@ func TestTrySeeds(t *testing.T) {
 	}
 	if len(results) != 2 {
 		t.Fatalf("試行は 2 回のはずが %d 回", len(results))
+	}
+	// 選局フックは試行ごとに 1 回、解除のあと・フィルタ経路の前に
+	// 呼ばれていること（1 回目：ガード付き 54 回・0x04 0 回、
+	// 2 回目：ガード付き 108 回・0x04 1 回）。
+	if len(*tuneChecks) != 2 {
+		t.Fatalf("選局は 2 回のはずが %d 回", len(*tuneChecks))
+	}
+	for i, want := range [][2]int{{54, 0}, {108, 1}} {
+		if (*tuneChecks)[i] != want {
+			t.Fatalf("試行 %d の選局はガード付き %d 回・0x04 %d 回のときのはずが %v", i, want[0], want[1], (*tuneChecks)[i])
+		}
 	}
 	if results[0].Packets != 0 || results[0].Row != "calc:table2:1" {
 		t.Fatalf("1 回目は 0 パケットのはずが %+v", results[0])
@@ -552,12 +587,22 @@ func TestTrySeedsAllZero(t *testing.T) {
 		{Name: "calc:table2:1", Seed: [16]byte{0x01}},
 		{Name: "calc:table1:1", Seed: [16]byte{0x02}},
 	}
-	winner, results := TrySeeds(starter, src, 0x81, seeds, 5*time.Second, io.Discard)
+	tune, tuneChecks := recordingTune(mock)
+	winner, results := TrySeeds(starter, src, 0x81, seeds, 5*time.Second, io.Discard, tune)
 	if winner != nil {
 		t.Fatalf("どの候補でも流れないはずが、勝者が %s", winner.Name)
 	}
 	if len(results) != 2 {
 		t.Fatalf("試行は 2 回のはずが %d 回", len(results))
+	}
+	// 選局フックは試行ごとに 1 回、解除のあと・フィルタ経路の前に呼ばれていること。
+	if len(*tuneChecks) != 2 {
+		t.Fatalf("選局は 2 回のはずが %d 回", len(*tuneChecks))
+	}
+	for i, want := range [][2]int{{54, 0}, {108, 1}} {
+		if (*tuneChecks)[i] != want {
+			t.Fatalf("試行 %d の選局はガード付き %d 回・0x04 %d 回のときのはずが %v", i, want[0], want[1], (*tuneChecks)[i])
+		}
 	}
 	for _, r := range results {
 		if r.Packets != 0 || r.Err != nil {
@@ -674,5 +719,261 @@ func TestObserveCommandBlock(t *testing.T) {
 		if pairs[i] != w {
 			t.Fatalf("書き込み %d は reg %#02x=%#02x のはずが reg %#02x=%#02x", i, w[0], w[1], pairs[i][0], pairs[i][1])
 		}
+	}
+}
+
+// TestUnlockBothCards は、解除ラウンドが両チューナー分をベンダーの順序で
+// 行うことを確かめる。mAgicTV 起動時の USB キャプチャの解除ラウンド
+// （125.532–126.658s）では、設定 5B/9B 呼び出しと末尾の 9B 呼び出しは
+// 1 系統目（0x4a）だけに送られ、2 系統目（0x4c）にはシード 16 回だけが
+// 送られている（キャプチャ全体で 0x4c へのガード付き書き込みはその 16 回だけ）。
+// 0x4a：設定 5B（10 回）→設定 9B（14 回）→シード 16 回→reg 0x05→直接 I2C、
+// 0x4c：シード 16 回→reg 0x05→直接 I2C、最後に 0x4a へ末尾の 9B（14 回）。
+func TestUnlockBothCards(t *testing.T) {
+	nonce := make([]byte, 16)
+	for i := range nonce {
+		nonce[i] = byte(i)
+	}
+	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+		if c.Request == asv5211.ReqNonce {
+			return append([]byte(nil), nonce...), nil
+		}
+		out := make([]byte, len(c.Data))
+		if len(out) > 0 {
+			out[0] = 1
+		}
+		return out, nil
+	}}
+	s := NewStarter(asv5211.New(mock), 0x4a)
+	s.Channel = 1
+	s.Sleep = func(time.Duration) {}
+	s.CardAddrs = []byte{0x4a, 0x4c}
+	sd, err := LookupSeed("c")
+	if err != nil {
+		t.Fatalf("LookupSeed: %v", err)
+	}
+	if err := s.Unlock(sd); err != nil {
+		t.Fatalf("Unlock: %v", err)
+	}
+	calls := mock.Calls
+	config5 := [][2]byte{
+		{0x00, 0x0c}, {0x02, 0x05}, {0x38, 0x00}, {0x3a, 0x00},
+		{0x40, 0x00}, {0x41, 0x83}, {0x42, 0x80}, {0x43, 0x7f}, {0x44, 0x7c}, {0x00, 0x0a},
+	}
+	config9 := [][2]byte{
+		{0x00, 0x0c}, {0x02, 0x09}, {0x38, 0x00}, {0x3a, 0x00},
+		{0x40, 0x00}, {0x41, 0x00}, {0x42, 0xa0}, {0x43, 0x09}, {0x44, 0x4c},
+		{0x45, 0x00}, {0x46, 0x00}, {0x47, 0x00}, {0x48, 0xe5}, {0x00, 0x0a},
+	}
+	final9 := [][2]byte{
+		{0x00, 0x0c}, {0x02, 0x09}, {0x38, 0x00}, {0x3a, 0x00},
+		{0x40, 0x00}, {0x41, 0x02}, {0x42, 0xa0}, {0x43, 0x09}, {0x44, 0x0c},
+		{0x45, 0x00}, {0x46, 0x00}, {0x47, 0x00}, {0x48, 0xa7}, {0x00, 0x0a},
+	}
+	var seed16 [][2]byte
+	for i, b := range sd.Seed {
+		seed16 = append(seed16, [2]byte{0x10 + byte(i), b})
+	}
+	want4a := append(append(append(append([][2]byte{}, config5...), config9...), seed16...), final9...)
+	if got := guardedPairs(t, calls, 0x4a, nonce); !equalPairs(got, want4a) {
+		t.Fatalf("0x4a のガード付き書き込みは %d 回（設定 5B→設定 9B→シード→末尾 9B）のはずが %d 回: %v", len(want4a), len(got), got)
+	}
+	// 2 系統目には設定呼び出しが無く、シード 16 回だけ。
+	if got := guardedPairs(t, calls, 0x4c, nonce); !equalPairs(got, seed16) {
+		t.Fatalf("0x4c のガード付き書き込みはシード 16 回だけのはずが %d 回: %v", len(got), got)
+	}
+	// 系統をまたぐ順序：0x4a のシードの最後 → 0x4c のシードの最初 →
+	// 末尾の 9B（0x41=0x02 が目印）→ reg 0x05 の書き込みは各シードのあと。
+	guardedIdx := func(addr, reg byte, val byte, after int) int {
+		for i := after + 1; i < len(calls); i++ {
+			c := calls[i]
+			if c.Request == asv5211.ReqGuardedWrite && byte(c.Value) == addr && byte(c.Value>>8) == reg {
+				if val == 0xff || unguardStream(c.Index, nonce) == val {
+					return i
+				}
+			}
+		}
+		return -1
+	}
+	i4aSeedLast := guardedIdx(0x4a, 0x1f, 0xff, -1)
+	i4cSeedFirst := guardedIdx(0x4c, 0x10, 0xff, -1)
+	iFinal := guardedIdx(0x4a, 0x41, 0x02, -1)
+	if !(i4aSeedLast > 0 && i4aSeedLast < i4cSeedFirst && i4cSeedFirst < iFinal) {
+		t.Fatalf("解除ラウンドの系統の順序が違う（0x4a シード末尾 %d、0x4c シード先頭 %d、末尾 9B %d）", i4aSeedLast, i4cSeedFirst, iFinal)
+	}
+	i05a := findCall(calls, func(c usbfs.ControlCall) bool {
+		return c.Request == asv5211.ReqRegWrite && c.Value == 0x054a && c.Index == 0x00a0
+	})
+	i05c := findCall(calls, func(c usbfs.ControlCall) bool {
+		return c.Request == asv5211.ReqRegWrite && c.Value == 0x054c && c.Index == 0x00a0
+	})
+	i4cSeedLast := guardedIdx(0x4c, 0x1f, 0xff, -1)
+	if !(i4aSeedLast < i05a && i05a < i4cSeedFirst && i4cSeedLast < i05c && i05c < iFinal) {
+		t.Fatalf("reg 0x05 の書き込みの順序が違う（0x4a %d、0x4c %d、末尾 9B %d）", i05a, i05c, iFinal)
+	}
+	// チューナー直接 I2C の 10B 書き込みは両系統分（2 回）。
+	// モックのプローブ読みは 0 が 4 バイトなので、どちらも
+	// [0xc0, 0x10, 5a c6 b3 17 e2 0d f8 49]。
+	writes, _ := i2cWrites(t, calls)
+	want10 := []byte{0xc0, 0x10, 0x5a, 0xc6, 0xb3, 0x17, 0xe2, 0x0d, 0xf8, 0x49}
+	var n10 int
+	for _, w := range writes {
+		if bytes.Equal(w, want10) {
+			n10++
+		}
+	}
+	if n10 != 2 {
+		t.Fatalf("10B 書き込みは両系統分で 2 回のはずが %d 回: %x", n10, writes)
+	}
+	// ガード付き書き込みの総数：0x4a が 54 回、0x4c が 16 回で 70 回。
+	var guarded int
+	for _, c := range calls {
+		if c.Request == asv5211.ReqGuardedWrite {
+			guarded++
+		}
+	}
+	if guarded != 70 {
+		t.Fatalf("ガード付き書き込みは 70 回のはずが %d 回", guarded)
+	}
+}
+
+func equalPairs(a, b [][2]byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// TestRecordOrder は、record の順序がベンダー（mAgicTV キャプチャ）と
+// 同じであることを確かめる：復調器の初期化 → 解除ラウンド →
+// 選局・ロック待ち → フィルタ経路。以前の選局→解除の順では、
+// ロックは取れても TS が 0 パケットだった。
+func TestRecordOrder(t *testing.T) {
+	nonce := make([]byte, 16)
+	for i := range nonce {
+		nonce[i] = byte(i)
+	}
+	// 復調器 0x30 の読み出しに決まった値を返す Mock。
+	// [0x30, reg] の 2 バイトの溜め送りのあとの 0x19 の読み出しで、
+	// 0x80=0x00、0xb0=0xa9（ロック）を返す。
+	// チューナー直接 I2C の確認 [0xc0, 0x00] の読み出しは 0 を返す。
+	var lastReg byte = 0xff
+	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+		if c.Request == asv5211.ReqNonce {
+			return append([]byte(nil), nonce...), nil
+		}
+		if c.Request == asv5211.ReqI2CFill && len(c.Data)-1 == 2 {
+			if byte(c.Value>>8) == 0x30 {
+				lastReg = byte(c.Index)
+			} else {
+				lastReg = 0xff
+			}
+		}
+		out := make([]byte, len(c.Data))
+		if len(out) > 0 {
+			out[0] = 1
+		}
+		if c.Request == asv5211.ReqRawI2CRead {
+			switch lastReg {
+			case 0x80:
+				out[1] = 0x00
+			case 0xb0:
+				out[1] = 0xa9
+			}
+		}
+		return out, nil
+	}}
+	br := asv5211.New(mock)
+	f := frontend.New(br, 0x30)
+	f.Sleep = func(time.Duration) {}
+	s := NewStarter(br, 0x4a)
+	s.Channel = 0
+	s.Sleep = func(time.Duration) {}
+	sd, err := LookupSeed("c")
+	if err != nil {
+		t.Fatalf("LookupSeed: %v", err)
+	}
+	if err := f.Init(); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	if err := s.Unlock(sd); err != nil {
+		t.Fatalf("Unlock: %v", err)
+	}
+	if err := f.Tune(557142857); err != nil {
+		t.Fatalf("Tune: %v", err)
+	}
+	if _, _, err := f.WaitLock(5 * time.Second); err != nil {
+		t.Fatalf("WaitLock: %v", err)
+	}
+	if err := s.FilterPathStart(); err != nil {
+		t.Fatalf("FilterPathStart: %v", err)
+	}
+	calls := mock.Calls
+	writes, wpos := i2cWrites(t, calls)
+	// 初期化表の先頭 [0x30, 0x03, 0x80]、選局ステップ 1 [0x30, 0x25, 0x00]、
+	// 選局の 10B 書き込み [0xc0, 0x10, 5a c6 b3 17 e2 0d f8 49] の位置。
+	findWrite := func(want []byte) int {
+		for j, w := range writes {
+			if bytes.Equal(w, want) {
+				return wpos[j]
+			}
+		}
+		return -1
+	}
+	iInitFirst := findWrite([]byte{0x30, 0x03, 0x80})
+	iTuneStep1 := findWrite([]byte{0x30, 0x25, 0x00})
+	// 10B 書き込みは解除ラウンドの tunerProbe と選局の Tune で 2 回出る
+	// （モックの読みはどちらも 0 なのでバイト列は同じ）。
+	// 選局のほうは後ろのもの。
+	iTune10 := -1
+	for j, w := range writes {
+		if bytes.Equal(w, []byte{0xc0, 0x10, 0x5a, 0xc6, 0xb3, 0x17, 0xe2, 0x0d, 0xf8, 0x49}) {
+			iTune10 = wpos[j]
+		}
+	}
+	if iInitFirst < 0 || iTuneStep1 < 0 || iTune10 < 0 {
+		t.Fatalf("初期化・選局の書き込みが見つからない（初期化 %d、ステップ 1 %d、10B %d）", iInitFirst, iTuneStep1, iTune10)
+	}
+	// 最初のシード書き込み（0x4a、reg 0x10）と、最後のガード付き書き込み
+	// （解除ラウンドの末尾の 9B）の位置。
+	iSeedFirst := findCall(calls, func(c usbfs.ControlCall) bool {
+		return c.Request == asv5211.ReqGuardedWrite && byte(c.Value) == 0x4a && byte(c.Value>>8) == 0x10
+	})
+	iGuardLast := -1
+	for i, c := range calls {
+		if c.Request == asv5211.ReqGuardedWrite {
+			iGuardLast = i
+		}
+	}
+	// ロックのポーリング（[0x30, 0x80] / [0x30, 0xb0] のあとの 0x19 読み）
+	// の最後の位置と、フィルタ表の読み出し（0x04）の位置。
+	var lastReg2 byte = 0xff
+	iLockPollLast := -1
+	iFilter := -1
+	for i, c := range calls {
+		if c.Request == asv5211.ReqI2CFill && len(c.Data)-1 == 2 {
+			if byte(c.Value>>8) == 0x30 {
+				lastReg2 = byte(c.Index)
+			} else {
+				lastReg2 = 0xff
+			}
+		}
+		if c.Request == asv5211.ReqRawI2CRead && (lastReg2 == 0x80 || lastReg2 == 0xb0) {
+			iLockPollLast = i
+		}
+		if c.Request == asv5211.ReqFilterRead && iFilter < 0 {
+			iFilter = i
+		}
+	}
+	// 初期化 → 解除（シード）→ 選局（10B・ステップ 1）→ ロック待ち →
+	// フィルタ経路（0x04）の順であること。
+	if !(iInitFirst < iSeedFirst && iSeedFirst < iGuardLast && iGuardLast < iTune10 && iTune10 < iTuneStep1 && iTuneStep1 < iLockPollLast && iLockPollLast < iFilter) {
+		t.Fatalf("record の順序が違う（初期化 %d、シード %d、解除末尾 %d、10B %d、ステップ 1 %d、ロック待ち %d、フィルタ %d）",
+			iInitFirst, iSeedFirst, iGuardLast, iTune10, iTuneStep1, iLockPollLast, iFilter)
 	}
 }

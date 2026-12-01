@@ -285,3 +285,47 @@ func TestDemodInitTable(t *testing.T) {
 		}
 	}
 }
+
+// TestInitFinal1C は、Init の最後の 0x1c 書き込みが系統で違うことを確かめる。
+// mAgicTV キャプチャ：0x30 は 0x1c=0x2a（122.575s）、
+// 0x34 は 0x1c=0x3a（123.145s、125.242s）。
+// 初期化表の 8 行目は 0x1c=0x3a なので、0x34 は同じ値の再書き込みになる。
+// 以前は両系統とも 0x2a を書いており、チューナー 1 がロックしない
+// 有力な原因だった。
+func TestInitFinal1C(t *testing.T) {
+	for _, tc := range []struct {
+		demod uint8
+		want  byte
+	}{
+		{0x30, 0x2a},
+		{0x34, 0x3a},
+	} {
+		mock := &usbfs.Mock{}
+		f := New(asv5211.New(mock), tc.demod)
+		f.Sleep = func(time.Duration) {}
+		if err := f.Init(); err != nil {
+			t.Fatalf("Init(0x%02x): %v", tc.demod, err)
+		}
+		writes := tuneWrites(t, mock.Calls)
+		// 電源 on(1)＋選択(1)＋初期化表(26)＋選択(1)＋チューナー表(19)
+		// ＋最後の 0x1c(1)＋チューナー 0x10=0x40(1)＋電源 off(1) = 51 回。
+		if len(writes) != 51 {
+			t.Fatalf("Init(0x%02x) の I2C 書き込みは 51 回のはずが %d 回: %x", tc.demod, len(writes), writes)
+		}
+		// 初期化表の 0x1c（書き込み 9）は両系統とも 0x3a。
+		if !bytes.Equal(writes[9], []byte{tc.demod, 0x1c, 0x3a}) {
+			t.Fatalf("Init(0x%02x) の初期化表の 0x1c は % x のはずが % x", tc.demod, []byte{tc.demod, 0x1c, 0x3a}, writes[9])
+		}
+		// 最後の 0x1c 書き込み（書き込み 48）が系統の値であること。
+		if !bytes.Equal(writes[48], []byte{tc.demod, 0x1c, tc.want}) {
+			t.Fatalf("Init(0x%02x) の最後の 0x1c は % x のはずが % x", tc.demod, []byte{tc.demod, 0x1c, tc.want}, writes[48])
+		}
+		// その後のチューナー 0x10=0x40 と電源 off も確認する。
+		if !bytes.Equal(writes[49], []byte{tc.demod, 0xfe, 0xc0, 0x10, 0x40}) {
+			t.Fatalf("Init(0x%02x) の書き込み 49 はチューナー 0x10=0x40 のはずが % x", tc.demod, writes[49])
+		}
+		if !bytes.Equal(writes[50], []byte{0x80, 0x05, 0x00, 0x00}) {
+			t.Fatalf("Init(0x%02x) の書き込み 50 は電源 off のはずが % x", tc.demod, writes[50])
+		}
+	}
+}

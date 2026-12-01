@@ -214,14 +214,18 @@ func (s *Starter) tunerProbe(addr byte) error {
 	return nil
 }
 
-// unlock はベンダーの解除ラウンド（MTV_START_CAPTURE_ANALYSIS.md §7.2(d)）を再現する。
+// Unlock はベンダーの解除ラウンド（MTV_START_CAPTURE_ANALYSIS.md §7.2(d)）を再現する。
 // 順序：設定 5B 呼び出し → 設定 9B 呼び出し → 各 IC について
 // シード書き込み → reg 0x05 → チューナー直接 I2C の交換（読み＋10B 書き込み） →
 // 末尾の 9B 呼び出し。
 // 設定呼び出し（5B/9B）と末尾の 9B は、B-CAS スロットのある 1 系統目
 // （CardAddrs の先頭、ログでは 0x4a）にだけ送る。ログでは 2 系統目には
-// 設定呼び出しが無い。
-func (s *Starter) unlock(seed Seed) error {
+// 設定呼び出しが無い：キャプチャ全体で 0x4c へのガード付き書き込みは
+// シード 16 回（126.074–126.099s）だけで、設定バッチは一度も無い。
+// ベンダーの順序では、この解除ラウンドは選局より前に行う（125s、選局は 174s）。
+// record は Unlock を選局の前に、フィルタ経路を選局・ロックのあとに呼ぶ
+// （Start はその両方をまとめたもの）。
+func (s *Starter) Unlock(seed Seed) error {
 	addrs := s.CardAddrs
 	if len(addrs) == 0 {
 		addrs = []byte{s.Addr}
@@ -250,7 +254,7 @@ func (s *Starter) unlock(seed Seed) error {
 	return nil
 }
 
-// filterPathStart はベンダーのフィルタ経路でのストリーム開始手順（チューン後）。
+// FilterPathStart はベンダーのフィルタ経路でのストリーム開始手順（選局・ロックのあと）。
 // 0x06 はここでは送らない。初回 BULK の後に ConfirmStart で送る。
 //
 // 手順（MTV_START_CAPTURE_ANALYSIS.md §6・§7.2(b)）：
@@ -258,7 +262,7 @@ func (s *Starter) unlock(seed Seed) error {
 //  2. フィルタのリセット（0x09、wValue=0x0101）。
 //  3. 約 150ms 待つ。
 //  4. フィルタの書き込み（0x05）×3。
-func (s *Starter) filterPathStart() error {
+func (s *Starter) FilterPathStart() error {
 	table, err := s.bridge.FilterTableRead(int(s.Channel))
 	if err != nil {
 		return fmt.Errorf("フィルタ表の読み出し（0x04）: %w", err)
@@ -293,22 +297,20 @@ func (s *Starter) filterPathStart() error {
 }
 
 // Start はストリーム開始の手順を実行する。実機未検証の実験的機能である。
+// Unlock（解除ラウンド）→ FilterPathStart（フィルタ経路）の順。
+// ベンダーの順序では、解除ラウンドは選局より前に行うため、
+// record では Start を使わず、Unlock・選局・FilterPathStart を
+// 別々に呼ぶ（cmd/rechz2w/main.go の runRecord 参照）。
+// TrySeeds は Start を使うが、選局フック（tune 引数）で
+// 解除とフィルタ経路のあいだに選局を挟む。
 //
-// 手順（ベンダーの解除ラウンド＋フィルタ経路。旧来の「0x05 → シード →
-// CF（0x40=0、0x41/0x43=0x1fff）→ 0x06」は、ログと合わないため廃止した。
-// CF の値は、設定呼び出しのブロック書き込みでログの値（0x40〜0x48）に
-// なる。NOTES.md 参照）：
-//  1. 解除ラウンド（設定 5B/9B 呼び出し、シード書き込み、reg 0x05、
-//     チューナー直接 I2C の確認、末尾の 9B 呼び出し）。
-//  2. フィルタ経路（0x04 の 66B 読み、0x09 リセット、150ms 待ち、0x05×3）。
-//
-// 要求 0x06 はここでは送らない。初回 BULK のあとに ConfirmStart で送る。
+// 要求 0x06 は Start では送らない。初回 BULK のあとに ConfirmStart で送る。
 // CaptureWithHook のフックから呼ぶこと。
 func (s *Starter) Start(seed Seed) error {
-	if err := s.unlock(seed); err != nil {
+	if err := s.Unlock(seed); err != nil {
 		return err
 	}
-	if err := s.filterPathStart(); err != nil {
+	if err := s.FilterPathStart(); err != nil {
 		return err
 	}
 	fmt.Fprintf(s.Log, "ストリーム開始（シード %s、レジスタ 0x05=%#02x）。実機未検証の実験的機能。\n", seed.Name, s.Reg05)
@@ -366,21 +368,37 @@ type TrialResult struct {
 	Err error
 }
 
-// TrySeeds は候補のシードを順に試す。各候補について Start（解除ラウンド＋
-// フィルタ経路）→ trial の間だけバルク IN を読んでパケット数を数え →
-// Stop（0x07）する。初回 BULK のあとに 0x06 を送る（ベンダーの順序）。
+// TrySeeds は候補のシードを順に試す。各候補について Unlock（解除ラウンド）→
+// tune（選局・ロック。nil なら省略し、解除→フィルタ経路の順になる）→
+// FilterPathStart（フィルタ経路）→ trial の間だけバルク IN を読んで
+// パケット数を数え → Stop（0x07）する。初回 BULK のあとに 0x06 を送る
+// （ベンダーの順序）。
+// ベンダーの順序（解除→選局→フィルタ経路）に合わせるための tune フックで、
+// record の試行では選局を挟む（cmd/rechz2w/main.go の runRecordCalc 参照）。
 // DES 復号はしない（計算シードに対する DES 鍵の導出関数がどのコードにも無いため、
 // 生パケットの数だけを数える）。
 // パケットが流れた候補があれば、それを返して試行を終える。
 // どの候補でも流れなければ winner は nil で、候補ごとの結果を返す。
-func TrySeeds(s *Starter, src StreamSource, ep uint8, seeds []Seed, trial time.Duration, log io.Writer) (winner *Seed, results []TrialResult) {
+func TrySeeds(s *Starter, src StreamSource, ep uint8, seeds []Seed, trial time.Duration, log io.Writer, tune func() error) (winner *Seed, results []TrialResult) {
 	if log == nil {
 		log = io.Discard
 	}
 	for i := range seeds {
 		sd := seeds[i]
-		if err := s.Start(sd); err != nil {
-			fmt.Fprintf(log, "候補 %s: 開始に失敗: %v\n", sd.Name, err)
+		if err := s.Unlock(sd); err != nil {
+			fmt.Fprintf(log, "候補 %s: 解除に失敗: %v\n", sd.Name, err)
+			results = append(results, TrialResult{Row: sd.Name, Packets: 0, Err: err})
+			continue
+		}
+		if tune != nil {
+			if err := tune(); err != nil {
+				fmt.Fprintf(log, "候補 %s: 選局に失敗: %v\n", sd.Name, err)
+				results = append(results, TrialResult{Row: sd.Name, Packets: 0, Err: err})
+				continue
+			}
+		}
+		if err := s.FilterPathStart(); err != nil {
+			fmt.Fprintf(log, "候補 %s: フィルタ経路に失敗: %v\n", sd.Name, err)
 			results = append(results, TrialResult{Row: sd.Name, Packets: 0, Err: err})
 			continue
 		}
