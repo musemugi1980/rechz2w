@@ -70,6 +70,10 @@ type fakeCard struct {
 	atr    []byte // ATR（ISO のバイト列、13 バイト）
 	resp   []byte // Exchange への応答（ISO のバイト列）
 	respOn bool   // 0x00=0x0a を受けたら応答を出す
+	// sentPCB は、最後にガード付きで 0x41 に書かれた値。
+	// T=1 のブロックの PCB（ビット反転したもの）が入る。
+	// 応答がバッファを上書きするため、送った PCB はここで確かめる。
+	sentPCB byte
 }
 
 func newFakeCard() *fakeCard {
@@ -123,6 +127,9 @@ func (f *fakeCard) handle(c usbfs.ControlCall) ([]byte, error) {
 		reg := byte(c.Value >> 8)
 		v := f.unguardValue(c.Index)
 		f.guard[reg] = v
+		if reg == 0x41 {
+			f.sentPCB = v
+		}
 		if reg == 0x00 && v == 0x0a && f.respOn {
 			// 命令の送信が終わった。応答をバッファに入れる。
 			f.regs[0x03] = byte(len(f.resp))
@@ -244,5 +251,164 @@ func TestExchange(t *testing.T) {
 	}
 	if !bytes.Equal(resp, fake.resp) {
 		t.Fatalf("応答は % x のはずが % x", fake.resp, resp)
+	}
+}
+
+// testECM は、mAgicTV 起動時キャプチャの 40B ブロック #0 の ECM ペイロード（30B）。
+var testECM = []byte{
+	0x00, 0x1e, 0x01, 0x73, 0x67, 0x0c, 0x46, 0xbe, 0xa9, 0x07,
+	0x85, 0x2f, 0x5f, 0xec, 0x14, 0xac, 0x5f, 0xc9, 0xa4, 0xde,
+	0x66, 0x97, 0x86, 0x63, 0x7b, 0xde, 0xdb, 0xe0, 0x45, 0xa7,
+}
+
+// testECMResponse は、ECM の応答の T=1 ブロック（29B）を作る。
+// pcb は送った I ブロックの N(S) に合わせる。
+// cw1 が奇数鍵、cw2 が偶数鍵。sw は応答の SW。
+func testECMResponse(pcb byte, cw1, cw2 [8]byte, sw [2]byte) []byte {
+	inf := []byte{0x00, 0x15, 0x00, 0x00, 0x08, 0x00}
+	inf = append(inf, cw1[:]...)
+	inf = append(inf, cw2[:]...)
+	inf = append(inf, 0x01, sw[0], sw[1])
+	return BuildT1Frame(0x00, pcb, inf)
+}
+
+func TestNextPCB(t *testing.T) {
+	c := New(nil, 0x4a, 0x11)
+	// 0 と 1 を交互に進む。
+	want := []byte{0x00, 0x40, 0x00, 0x40}
+	for i, w := range want {
+		if got := c.nextPCB(); got != w {
+			t.Fatalf("%d 回目の PCB は %#02x のはずが %#02x", i+1, w, got)
+		}
+	}
+	// SetNextNS で合わせられる。
+	c.SetNextNS(1)
+	if got := c.nextPCB(); got != 0x40 {
+		t.Fatalf("SetNextNS(1) のあとの PCB は 0x40 のはずが %#02x", got)
+	}
+	c.SetNextNS(0)
+	if got := c.nextPCB(); got != 0x00 {
+		t.Fatalf("SetNextNS(0) のあとの PCB は 0x00 のはずが %#02x", got)
+	}
+}
+
+func TestECMFrame(t *testing.T) {
+	// APDU は 90 34 00 00 1e <30B ECM> 00（36 バイト）。
+	// T=1 ブロックは 00 PCB 24 <APDU> LRC（40 バイト）。
+	apdu := []byte{0x90, 0x34, 0x00, 0x00, 0x1e}
+	apdu = append(apdu, testECM...)
+	apdu = append(apdu, 0x00)
+	for _, pcb := range []byte{0x00, 0x40} {
+		frame := ecmFrame(testECM, pcb)
+		want := BuildT1Frame(0x00, pcb, apdu)
+		if !bytes.Equal(frame, want) {
+			t.Fatalf("PCB %#02x のフレームは % x のはずが % x", pcb, want, frame)
+		}
+		if len(frame) != 40 {
+			t.Fatalf("ECM のブロックは 40 バイトのはずが %d バイト", len(frame))
+		}
+		if frame[2] != 0x24 {
+			t.Fatalf("ECM のブロックの LEN は 0x24 のはずが %#02x", frame[2])
+		}
+		if !ValidateT1Frame(frame) {
+			t.Fatalf("ECM のブロックの LRC が合わない")
+		}
+	}
+}
+
+func TestProcessECM(t *testing.T) {
+	cw1 := [8]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}
+	cw2 := [8]byte{0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18}
+	fake := newFakeCard()
+	fake.resp = testECMResponse(0x00, cw1, cw2, [2]byte{0x90, 0x00})
+	fake.respOn = true
+	fake.regs[0x04] = 0x81
+	fake.regs[0x03] = byte(len(fake.resp))
+	mock := &usbfs.Mock{Handler: fake.handle}
+	c := New(asv5211.New(mock), 0x4a, 0x11)
+	c.Sleep = func(time.Duration) {}
+	// 1 回目：N(S)=0（PCB 0x00）。
+	cw, err := c.ProcessECM(testECM)
+	if err != nil {
+		t.Fatalf("ProcessECM（1 回目）: %v", err)
+	}
+	want := append(append([]byte{}, cw1[:]...), cw2[:]...)
+	if !bytes.Equal(cw[:], want) {
+		t.Fatalf("CW は % x（奇数鍵が先）のはずが % x", want, cw)
+	}
+	if got := BitReverse(fake.sentPCB); got != 0x00 {
+		t.Fatalf("1 回目の PCB は 0x00 のはずが %#02x", got)
+	}
+	// 2 回目：N(S)=1（PCB 0x40）に進む。CW も変わる。
+	cw1b := [8]byte{0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28}
+	cw2b := [8]byte{0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38}
+	fake.resp = testECMResponse(0x40, cw1b, cw2b, [2]byte{0x90, 0x00})
+	fake.regs[0x03] = byte(len(fake.resp))
+	cw, err = c.ProcessECM(testECM)
+	if err != nil {
+		t.Fatalf("ProcessECM（2 回目）: %v", err)
+	}
+	want = append(append([]byte{}, cw1b[:]...), cw2b[:]...)
+	if !bytes.Equal(cw[:], want) {
+		t.Fatalf("2 回目の CW は % x のはずが % x", want, cw)
+	}
+	if got := BitReverse(fake.sentPCB); got != 0x40 {
+		t.Fatalf("2 回目の PCB は 0x40 のはずが %#02x", got)
+	}
+}
+
+func TestProcessECMBadSW(t *testing.T) {
+	cw1 := [8]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}
+	cw2 := [8]byte{0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18}
+	fake := newFakeCard()
+	// SW が 90 00 ではない。
+	fake.resp = testECMResponse(0x00, cw1, cw2, [2]byte{0x6a, 0x82})
+	fake.respOn = true
+	fake.regs[0x04] = 0x81
+	fake.regs[0x03] = byte(len(fake.resp))
+	mock := &usbfs.Mock{Handler: fake.handle}
+	c := New(asv5211.New(mock), 0x4a, 0x11)
+	c.Sleep = func(time.Duration) {}
+	if _, err := c.ProcessECM(testECM); err == nil {
+		t.Fatalf("SW が 90 00 でないのにエラーにならない")
+	}
+}
+
+func TestProcessECMBadPCB(t *testing.T) {
+	cw1 := [8]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}
+	cw2 := [8]byte{0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18}
+	fake := newFakeCard()
+	// 送るのは N(S)=0（PCB 0x00）なのに、応答の PCB が 0x40。
+	fake.resp = testECMResponse(0x40, cw1, cw2, [2]byte{0x90, 0x00})
+	fake.respOn = true
+	fake.regs[0x04] = 0x81
+	fake.regs[0x03] = byte(len(fake.resp))
+	mock := &usbfs.Mock{Handler: fake.handle}
+	c := New(asv5211.New(mock), 0x4a, 0x11)
+	c.Sleep = func(time.Duration) {}
+	if _, err := c.ProcessECM(testECM); err == nil {
+		t.Fatalf("応答の PCB が送った N(S) と合わないのにエラーにならない")
+	}
+}
+
+func TestProcessECMShortResponse(t *testing.T) {
+	fake := newFakeCard()
+	// 29 バイトではない短い応答。
+	fake.resp = BuildT1Frame(0x00, 0x00, []byte{0x90, 0x00})
+	fake.respOn = true
+	fake.regs[0x04] = 0x81
+	fake.regs[0x03] = byte(len(fake.resp))
+	mock := &usbfs.Mock{Handler: fake.handle}
+	c := New(asv5211.New(mock), 0x4a, 0x11)
+	c.Sleep = func(time.Duration) {}
+	if _, err := c.ProcessECM(testECM); err == nil {
+		t.Fatalf("短い応答なのにエラーにならない")
+	}
+}
+
+func TestProcessECMBadLength(t *testing.T) {
+	c := New(nil, 0x4a, 0x11)
+	if _, err := c.ProcessECM([]byte{0x00, 0x1e, 0x01}); err == nil {
+		t.Fatalf("30 バイトではない ECM なのにエラーにならない")
 	}
 }

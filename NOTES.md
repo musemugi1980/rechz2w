@@ -293,6 +293,28 @@ rechz2w は初回 BULK を受け取ったことがないため、初回チャン
 reg05 a0/80/20、`--no-des` の 6 通りすべてで TS が 0 パケットだった。
 新しい手順での実機確認はまだない。
 
+### チップが CW を中で使って TS を復号するのか（CW 交換で確かめる）
+
+40B コマンドブロックは、ECM→CW の交換だった。ベンダー（mAgicTV）は約
+2 秒ごとに ECM の APDU `90 34` を T=1 の I ブロック（40B）で送り、
+29B の応答で CW（16B、奇数鍵が先）を受け取っている
+（CW_PATH_ANALYSIS.md §1）。`record` は 2026-12-01 にこの交換を入れた。
+録画の TS から PAT→PMT→CA 記述子で ECM の PID を見つけ（`internal/ecm`）、
+最新の ECM を約 2 秒ごとにカードに送る（`internal/card.ProcessECM`、
+`internal/stream.CWExchanger`）。T=1 の N(S) は 0 と 1 を交互に進める。
+INT（90 30）は BlockWrite で送られていて、その PCB が 0x40（N(S)=1）
+だったため、交換の前に `SetNextNS(0)` で N(S)=0 から始める。
+成功するたびに時刻・SW・CW が変わったかどうかをログに出す。
+失敗しても警告だけで録画は続ける。`--no-card-init` なら交換もしない。
+
+答える問いは、チップが CW を中で使って TS を復号するのかどうか。
+チップが復号すれば、録画した TS の映像・音声の PID の
+transport_scrambling_control が 0 になる。ならない場合は、ホスト側で
+MULTI2 復号をする（そのときは INT コマンド `90 30` も要る。別途の実装）。
+CW は `CWExchanger.LatestCW` で取れるよう取ってある。
+実機での確認は、録画してから出力ファイルに同じ PID・スクランブルの解析を
+かけること（CW_PATH_ANALYSIS.md §4 参照）。実機確認はまだない。
+
 ### KSPROPERTY の GUID が不明（2026-11-30 に判明）
 
 解除関数は、IOCTL ではなく KSPROPERTY（`IOCTL_KS_PROPERTY` 0x2F0003 +

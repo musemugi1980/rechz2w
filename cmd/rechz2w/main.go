@@ -14,15 +14,18 @@
 package main
 
 import (
+	"context"
 	"encoding/hex"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
 
 	"rechz2w/internal/board"
 	"rechz2w/internal/card"
+	"rechz2w/internal/ecm"
 	"rechz2w/internal/frontend"
 	"rechz2w/internal/seed"
 	"rechz2w/internal/stream"
@@ -207,6 +210,38 @@ func tgt39FromInfo(info *board.CustomerInfo) ([8]byte, error) {
 	}
 	copy(out[:], info.Raw[0x31:0x39])
 	return out, nil
+}
+
+// ecmFeedWriter は、TS をファイルに書くと同時に ECM の抽出器に流す。
+// 録画の受信ループは、そろった 188 バイトのパケットをここに書く。
+// 抽出器は PAT→PMT→CA 記述子から ECM の PID を見つけ、最新の ECM を持つ。
+type ecmFeedWriter struct {
+	w   io.Writer
+	ext *ecm.Extractor
+}
+
+func (e *ecmFeedWriter) Write(p []byte) (int, error) {
+	e.ext.Feed(p)
+	return e.w.Write(p)
+}
+
+// startCWExchange は、録画中の ECM→CW の交換を別のゴルーチンで始める。
+// cardObj が nil（--no-card-init）のときは何もしない。
+// INT（90 30）は BlockWrite で送られていて、その PCB が 0x40（N(S)=1）
+// だったため、次は N(S)=0 から始める（SetNextNS(0)）。
+// 返す cancel を呼ぶと交換が止まる。呼び出し側は、録画のあとで cancel を
+// 呼ぶこと（defer でもよい）。
+func startCWExchange(cardObj *card.Card, ext *ecm.Extractor) context.CancelFunc {
+	if cardObj == nil {
+		return func() {}
+	}
+	cardObj.SetNextNS(0)
+	exchanger := stream.NewCWExchanger(cardObj, ext)
+	exchanger.Log = os.Stderr
+	ctx, cancel := context.WithCancel(context.Background())
+	go exchanger.Run(ctx)
+	fmt.Fprintln(os.Stderr, "CW 交換を始めた（ECM→CW、約 2 秒ごと）。")
+	return cancel
 }
 
 // initFrontend は、復調器の初期化だけをする（選局はまだしない）。
@@ -417,6 +452,9 @@ func runRecord(args []string) error {
 	// なおここで c.Close() は呼ばない。カードのセッションは録画中も開いた
 	// ままにしておく（ベンダーも視聴中は開いたまま。終わりの Close は
 	// defer b.Close() のベンダー手順にまかせる）。
+	// cardObj は録画中の CW 交換でも使うため、ブロックの外に出す。
+	// --no-card-init なら nil のまま（CW 交換もしない）。
+	var cardObj *card.Card
 	if !*noCardInit {
 		c := card.New(b.Bridge(), b.Tuner().CardAddr(), b.Tuner().ResetMask())
 		c.Log = os.Stderr
@@ -435,6 +473,7 @@ func runRecord(args []string) error {
 			return fmt.Errorf("カード情報の問い合わせ: %w", err)
 		}
 		fmt.Printf("カード情報の応答: % x\n", info)
+		cardObj = c
 	}
 	starter := stream.NewStarter(b.Bridge(), b.Tuner().CardAddr())
 	starter.Channel = uint8(b.Tuner().Channel())
@@ -454,7 +493,7 @@ func runRecord(args []string) error {
 	}
 	fmt.Fprintf(os.Stderr, "バルク IN エンドポイント: 0x%02x\n", bulkEp)
 	if calc {
-		return runRecordCalc(b, info, fe, &ff, starter, calcInput2, *tgt39Hex, *trialSec, *durationSec, *out, bulkEp)
+		return runRecordCalc(b, info, fe, &ff, starter, cardObj, calcInput2, *tgt39Hex, *trialSec, *durationSec, *out, bulkEp)
 	}
 	seed, err := stream.LookupSeed(*seedName)
 	if err != nil {
@@ -508,6 +547,10 @@ func runRecord(args []string) error {
 		return err
 	}
 	defer f.Close()
+	// ECM の抽出器。TS をファイルに書くと同時に、ECM の PID を見つけて
+	// 最新の ECM を持つ。CW 交換の元になる。
+	ext := ecm.New()
+	outWriter := &ecmFeedWriter{w: f, ext: ext}
 	// ロック待ち（フィルタ経路のあと）。待ちのあいだに届いたチャンクは
 	// DrainWhile でためておく。ベンダーでは初回 BULK 51B がロック待ちの
 	// あいだに届く。受信のチャンネルは 8 個しかためられず、読む人が
@@ -520,10 +563,16 @@ func runRecord(args []string) error {
 	if err != nil {
 		return err
 	}
+	// CW 交換（ECM→CW）を録画のあいだ約 2 秒ごとにくり返す。
+	// 別のゴルーチンで動き、録画を止めない。失敗しても警告だけで続ける。
+	// 受信のあとで止める。
+	stopCWExchange := startCWExchange(cardObj, ext)
+	defer stopCWExchange()
 	// 受信の窓（--duration）は、ロック待ちのあとから数える。
 	// ロック待ちのあいだに届いたチャンク（pre）は、窓の最初に流す。
-	packets, n, err := stream.CaptureStreamBuffered(bulk, pre, cipher, time.Duration(*durationSec)*time.Second, f, nil)
+	packets, n, err := stream.CaptureStreamBuffered(bulk, pre, cipher, time.Duration(*durationSec)*time.Second, outWriter, nil)
 	bulk.Stop()
+	stopCWExchange()
 	if err != nil {
 		return err
 	}
@@ -542,7 +591,7 @@ func runRecord(args []string) error {
 // 計算シードに対する DES 鍵の導出関数（DTV_5606B2_KeyTransfer1/2）は
 // どのコードにも無く、導出できないため、試行も本番も DES 復号なし
 // （生パケットのまま）で録画する。
-func runRecordCalc(b *board.Board, info *board.CustomerInfo, fe *frontend.Frontend, ff *freqFlags, starter *stream.Starter, input2 [16]byte, tgt39Flag string, trialSec, durationSec int, out string, bulkEp uint8) error {
+func runRecordCalc(b *board.Board, info *board.CustomerInfo, fe *frontend.Frontend, ff *freqFlags, starter *stream.Starter, cardObj *card.Card, input2 [16]byte, tgt39Flag string, trialSec, durationSec int, out string, bulkEp uint8) error {
 	var tgt39 [8]byte
 	if tgt39Flag == "" || tgt39Flag == "auto" {
 		t, err := tgt39FromInfo(info)
@@ -630,6 +679,10 @@ func runRecordCalc(b *board.Board, info *board.CustomerInfo, fe *frontend.Fronte
 		return err
 	}
 	defer f.Close()
+	// ECM の抽出器。TS をファイルに書くと同時に、ECM の PID を見つけて
+	// 最新の ECM を持つ。CW 交換の元になる。
+	ext := ecm.New()
+	outWriter := &ecmFeedWriter{w: f, ext: ext}
 	// ロック待ち（フィルタ経路のあと）。待ちのあいだに届いたチャンクは
 	// DrainWhile でためておく（ベンダーでは初回 BULK 51B がロック待ちの
 	// あいだに届く）。
@@ -640,10 +693,16 @@ func runRecordCalc(b *board.Board, info *board.CustomerInfo, fe *frontend.Fronte
 	if err != nil {
 		return err
 	}
+	// CW 交換（ECM→CW）を録画のあいだ約 2 秒ごとにくり返す。
+	// 別のゴルーチンで動き、録画を止めない。失敗しても警告だけで続ける。
+	// 受信のあとで止める。
+	stopCWExchange := startCWExchange(cardObj, ext)
+	defer stopCWExchange()
 	// 受信の窓（--duration）は、ロック待ちのあとから数える。
 	// ロック待ちのあいだに届いたチャンク（pre）は、窓の最初に流す。
-	packets, n, err := stream.CaptureStreamBuffered(bulk, pre, nil, time.Duration(durationSec)*time.Second, f, nil)
+	packets, n, err := stream.CaptureStreamBuffered(bulk, pre, nil, time.Duration(durationSec)*time.Second, outWriter, nil)
 	bulk.Stop()
+	stopCWExchange()
 	if err != nil {
 		return err
 	}

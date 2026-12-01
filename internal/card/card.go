@@ -14,8 +14,10 @@
 package card
 
 import (
+	"bytes"
 	"fmt"
 	"io"
+	"sync"
 	"time"
 
 	"rechz2w/internal/asv5211"
@@ -49,6 +51,12 @@ type Card struct {
 	Sleep func(time.Duration)
 	// Log に書く先があれば、経過を書く。
 	Log io.Writer
+
+	// seqMu は N(S) の順序番号を守る。
+	seqMu sync.Mutex
+	// seq は次に送る I ブロックの N(S)（0 か 1）。
+	// PCB は 0x00（N(S)=0）か 0x40（N(S)=1）になる。
+	seq uint8
 }
 
 // New は Card を作る。
@@ -394,7 +402,85 @@ func (c *Card) IFSRequest() ([]byte, error) {
 	return c.Exchange(BuildT1Frame(0x00, 0xc1, []byte{0xfe}))
 }
 
+// nextPCB は次に送る I ブロックの PCB を返す。
+// N(S) は 0 と 1 を交互に進む。T=1 では、応答の PCB が
+// 送った I ブロックの N(S) と合う（キャプチャで 27/27 確認）。
+func (c *Card) nextPCB() byte {
+	c.seqMu.Lock()
+	defer c.seqMu.Unlock()
+	pcb := c.seq << 6
+	c.seq ^= 1
+	return pcb
+}
+
+// SetNextNS は、次に送る I ブロックの N(S) を決める。
+// カード初期化のときに INT（90 30）が BlockWrite で送られていて、
+// その I ブロックの PCB が 0x40（N(S)=1）だった場合、
+// カードは次に N(S)=0 を待っているため、SetNextNS(0) を呼ぶ。
+func (c *Card) SetNextNS(ns int) {
+	c.seqMu.Lock()
+	defer c.seqMu.Unlock()
+	if ns&1 == 1 {
+		c.seq = 1
+	} else {
+		c.seq = 0
+	}
+}
+
+// ecmFrame は ECM の APDU（90 34 00 00 1e <30B ECM> 00）を
+// T=1 の I ブロックにする。pcb は nextPCB の返す値。
+// APDU は 36 バイト（LEN 0x24）で、ブロック全体は 40 バイトになる。
+func ecmFrame(ecm []byte, pcb byte) []byte {
+	apdu := make([]byte, 0, len(ecm)+6)
+	apdu = append(apdu, 0x90, 0x34, 0x00, 0x00, byte(len(ecm)))
+	apdu = append(apdu, ecm...)
+	apdu = append(apdu, 0x00)
+	return BuildT1Frame(0x00, pcb, apdu)
+}
+
+// ProcessECM は ECM（30B）をカードに渡し、復号した CW（16B、奇数鍵が先）を返す。
+// T=1 の I ブロックで 90 34 の APDU を送る。応答は 29B の I ブロックで、
+// INF が `00 15 00 00 08 00` + CW1（奇数、8B）+ CW2（偶数、8B）+ `01` +
+// SW `90 00`。CW は recfriio の r[6:22]（INF の 6〜21 バイト目）にあたる。
+// SW が 90 00 でない、応答が短い・形がおかしい、PCB が送った N(S) と
+// 合わないときはエラーを返す（ゼロの CW を黙って返さない）。
+func (c *Card) ProcessECM(ecm []byte) ([16]byte, error) {
+	var cw [16]byte
+	if len(ecm) != 30 {
+		return cw, fmt.Errorf("ECM は 30 バイトのはずが %d バイト", len(ecm))
+	}
+	pcb := c.nextPCB()
+	resp, err := c.Exchange(ecmFrame(ecm, pcb))
+	if err != nil {
+		return cw, fmt.Errorf("ECM の交換: %w", err)
+	}
+	if len(resp) != 29 {
+		return cw, fmt.Errorf("ECM の応答は 29 バイトのはずが %d バイト（% x）", len(resp), resp)
+	}
+	if resp[1] != pcb {
+		return cw, fmt.Errorf("ECM の応答の PCB が送った N(S) と合わない（送ったのは %#02x、応答は %#02x）", pcb, resp[1])
+	}
+	if resp[2] != 0x19 {
+		return cw, fmt.Errorf("ECM の応答の LEN が 0x19 ではない（%#02x）", resp[2])
+	}
+	inf := resp[3 : 3+int(resp[2])] // INF は 25 バイト。
+	if !bytes.Equal(inf[:6], []byte{0x00, 0x15, 0x00, 0x00, 0x08, 0x00}) {
+		return cw, fmt.Errorf("ECM の応答の見出しがおかしい（% x）", inf[:6])
+	}
+	if inf[22] != 0x01 {
+		return cw, fmt.Errorf("ECM の応答の 22 バイト目が 0x01 ではない（%#02x）", inf[22])
+	}
+	if inf[23] != 0x90 || inf[24] != 0x00 {
+		return cw, fmt.Errorf("ECM の応答の SW が 90 00 ではない（%02x %02x）", inf[23], inf[24])
+	}
+	copy(cw[:], inf[6:22])
+	return cw, nil
+}
+
 // CardInfo はカード情報の問い合わせ（I ブロック、INF = 90 32 00 00 00）を送る。
+// リセット直後の最初の I ブロックで、PCB は 0x00（N(S)=0）に固定する。
+// N(S) のカウンタは進めない。ECM の交換は、INT（90 30）のあとに
+// SetNextNS(0) で合わせる。
 func (c *Card) CardInfo() ([]byte, error) {
 	return c.Exchange(BuildT1Frame(0x00, 0x00, []byte{0x90, 0x32, 0x00, 0x00, 0x00}))
 }

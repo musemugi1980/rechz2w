@@ -2,9 +2,11 @@ package stream
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1421,4 +1423,191 @@ func TestCaptureStreamBuffered(t *testing.T) {
 		t.Fatalf("出力の順序が違う（pre が先のはず）")
 	}
 	// pre が空なら CaptureStream と同じ（TestCaptureStream で確認済み）。
+}
+
+// fakeCWCard は CW 交換の試験用の偽のカード。
+type fakeCWCard struct {
+	mu    sync.Mutex
+	calls [][]byte // 渡された ECM の列
+	cw    [16]byte
+	err   error
+}
+
+func (f *fakeCWCard) ProcessECM(ecm []byte) ([16]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, append([]byte(nil), ecm...))
+	if f.err != nil {
+		return [16]byte{}, f.err
+	}
+	return f.cw, nil
+}
+
+func (f *fakeCWCard) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
+}
+
+// fakeECMSource は CW 交換の試験用の偽の ECM の元。
+type fakeECMSource struct {
+	mu  sync.Mutex
+	ecm []byte
+	ok  bool
+}
+
+func (f *fakeECMSource) Latest() ([]byte, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.ok {
+		return nil, false
+	}
+	return append([]byte(nil), f.ecm...), true
+}
+
+func (f *fakeECMSource) set(ecm []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ecm = append([]byte(nil), ecm...)
+	f.ok = true
+}
+
+// waitCWCalls は、fakeCWCard の呼び出し回数が n になるまで待つ。
+func waitCWCalls(t *testing.T, f *fakeCWCard, n int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if f.callCount() >= n {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("ProcessECM の呼び出しが %d 回にならない（いま %d 回）", n, f.callCount())
+}
+
+func TestCWExchangerExchangesNewECM(t *testing.T) {
+	ecm := make([]byte, 30)
+	for i := range ecm {
+		ecm[i] = byte(i)
+	}
+	src := &fakeECMSource{}
+	src.set(ecm)
+	card := &fakeCWCard{cw: [16]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18}}
+	var log bytes.Buffer
+	x := NewCWExchanger(card, src)
+	x.Interval = 30 * time.Millisecond
+	x.Log = &log
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		x.Run(ctx)
+	}()
+	// 1 回の交換を待ってから、数回分の間隔だけ待つ。
+	// ECM が変わらなければ、2 回目の交換はしない。
+	waitCWCalls(t, card, 1)
+	time.Sleep(150 * time.Millisecond)
+	cancel()
+	<-done
+	if got := card.callCount(); got != 1 {
+		t.Fatalf("ECM が変わらなければ交換は 1 回だけのはずが %d 回", got)
+	}
+	cw, ok := x.LatestCW()
+	if !ok {
+		t.Fatalf("交換が成功したのに CW が取れない")
+	}
+	if cw != card.cw {
+		t.Fatalf("CW は % x のはずが % x", card.cw, cw)
+	}
+	if !strings.Contains(log.String(), "CW 交換") || !strings.Contains(log.String(), "0102030405060708") {
+		t.Fatalf("成功のログに CW 交換と CW がない：%q", log.String())
+	}
+}
+
+func TestCWExchangerECMChange(t *testing.T) {
+	ecm1 := make([]byte, 30)
+	for i := range ecm1 {
+		ecm1[i] = byte(i)
+	}
+	ecm2 := make([]byte, 30)
+	for i := range ecm2 {
+		ecm2[i] = byte(0x80 + i)
+	}
+	src := &fakeECMSource{}
+	src.set(ecm1)
+	card := &fakeCWCard{cw: [16]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18}}
+	var log bytes.Buffer
+	x := NewCWExchanger(card, src)
+	x.Interval = 30 * time.Millisecond
+	x.Log = &log
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		x.Run(ctx)
+	}()
+	// 1 回目の交換を待ってから ECM を変え、2 回目の交換を待つ。
+	waitCWCalls(t, card, 1)
+	src.set(ecm2)
+	waitCWCalls(t, card, 2)
+	cancel()
+	<-done
+	if got := card.callCount(); got != 2 {
+		t.Fatalf("ECM が変われば交換は 2 回のはずが %d 回", got)
+	}
+	if !strings.Contains(log.String(), "CW が変わった") {
+		t.Fatalf("CW が変わったログがない：%q", log.String())
+	}
+}
+
+func TestCWExchangerNoECM(t *testing.T) {
+	src := &fakeECMSource{} // ECM はまだ来ていない。
+	card := &fakeCWCard{}
+	x := NewCWExchanger(card, src)
+	x.Interval = 20 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		x.Run(ctx)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	<-done
+	if got := card.callCount(); got != 0 {
+		t.Fatalf("ECM が無ければ交換はしないはずが %d 回", got)
+	}
+	if _, ok := x.LatestCW(); ok {
+		t.Fatalf("交換していないのに CW がある")
+	}
+}
+
+func TestCWExchangerFailureContinues(t *testing.T) {
+	ecm := make([]byte, 30)
+	for i := range ecm {
+		ecm[i] = byte(i)
+	}
+	src := &fakeECMSource{}
+	src.set(ecm)
+	card := &fakeCWCard{err: errors.New("カードが応答しない")}
+	var log bytes.Buffer
+	x := NewCWExchanger(card, src)
+	x.Interval = 30 * time.Millisecond
+	x.Log = &log
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		x.Run(ctx)
+	}()
+	// 失敗しても、ECM が変わっていないため次の間隔でまた試す。
+	waitCWCalls(t, card, 2)
+	cancel()
+	<-done
+	if !strings.Contains(log.String(), "CW 交換に失敗") {
+		t.Fatalf("失敗の警告ログがない：%q", log.String())
+	}
+	if _, ok := x.LatestCW(); ok {
+		t.Fatalf("失敗したのに CW がある")
+	}
 }

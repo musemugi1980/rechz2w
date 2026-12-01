@@ -20,6 +20,8 @@
 package stream
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"sync"
@@ -733,4 +735,109 @@ func CaptureWithHook(src StreamSource, ep byte, cipher *StreamCipher, duration t
 	}
 	defer stream.Stop()
 	return CaptureStream(stream, cipher, duration, w, onFirstChunk)
+}
+
+// CWCard は CW 交換で使うカードの口。card.Card の ProcessECM を満たす。
+type CWCard interface {
+	// ProcessECM は ECM（30B）をカードに渡し、CW（16B、奇数鍵が先）を返す。
+	ProcessECM(ecm []byte) ([16]byte, error)
+}
+
+// ECMSource は最新の ECM を返す口。ecm.Extractor の Latest を満たす。
+type ECMSource interface {
+	// Latest は最新の ECM（30B）を返す。まだ ECM が来ていなければ false。
+	Latest() ([]byte, bool)
+}
+
+// CWExchanger は、録画中に ECM→CW の交換を約 2 秒ごとにくり返す。
+// ベンダー（mAgicTV）は約 2 秒ごとに ECM をカードに送っている
+// （CW_PATH_ANALYSIS.md §1.3）。
+// 交換は、録画の受信とは別のゴルーチンで動く。カードへの書き込みは
+// ブリッジの mutex で直列化されるため、キープアライブとぶつからない。
+// 交換に失敗しても録画は続ける（警告だけ出す）。交換をしなくても
+// 録画は流れる（以前の挙動）ため、失敗で録画を止めない。
+// CW は、将来のホスト側 MULTI2 復号のために LatestCW で取れる。
+// チップが CW を中で使って TS を復号するのか、ホスト側で MULTI2 を
+// する必要があるのかは、実機の結果で決める（NOTES.md 参照）。
+type CWExchanger struct {
+	Card   CWCard
+	Source ECMSource
+	// Interval は交換の間隔。既定は 2 秒。
+	Interval time.Duration
+	// Log に書く先があれば、経過を書く。
+	Log io.Writer
+
+	mu      sync.Mutex
+	lastECM []byte
+	lastCW  [16]byte
+	hasCW   bool
+}
+
+// NewCWExchanger は CWExchanger を作る。
+func NewCWExchanger(card CWCard, source ECMSource) *CWExchanger {
+	return &CWExchanger{Card: card, Source: source, Interval: 2 * time.Second, Log: io.Discard}
+}
+
+// LatestCW は、最後に受け取った CW（16B、奇数鍵が先）を返す。
+// まだ交換が成功していなければ false。
+func (x *CWExchanger) LatestCW() ([16]byte, bool) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.lastCW, x.hasCW
+}
+
+// Run は、ctx が止まるまで ECM→CW の交換をくり返す。
+// すぐに 1 回交換してから、Interval ごとにくり返す。
+// ECM がまだ来ていない、または前回と変わっていないときは送らない。
+func (x *CWExchanger) Run(ctx context.Context) {
+	if x.Interval <= 0 {
+		x.Interval = 2 * time.Second
+	}
+	log := x.Log
+	if log == nil {
+		log = io.Discard
+	}
+	// すぐに 1 回、そのあと Interval ごとに。
+	ticker := time.NewTicker(x.Interval)
+	defer ticker.Stop()
+	x.exchangeOnce(log)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			x.exchangeOnce(log)
+		}
+	}
+}
+
+// exchangeOnce は、ECM が前回の交換から変わっていれば 1 回交換する。
+// 失敗しても警告だけ出して、録画は続ける。
+func (x *CWExchanger) exchangeOnce(log io.Writer) {
+	ecm, ok := x.Source.Latest()
+	if !ok {
+		return
+	}
+	x.mu.Lock()
+	changed := !bytes.Equal(ecm, x.lastECM)
+	x.mu.Unlock()
+	if !changed {
+		return
+	}
+	cw, err := x.Card.ProcessECM(ecm)
+	if err != nil {
+		fmt.Fprintf(log, "%s CW 交換に失敗（警告。録画は続ける）: %v\n", time.Now().Format("15:04:05"), err)
+		return
+	}
+	x.mu.Lock()
+	cwChanged := !x.hasCW || cw != x.lastCW
+	x.lastECM = append([]byte(nil), ecm...)
+	x.lastCW = cw
+	x.hasCW = true
+	x.mu.Unlock()
+	if cwChanged {
+		fmt.Fprintf(log, "%s CW 交換：SW 90 00、CW が変わった（奇数 %x、偶数 %x）\n", time.Now().Format("15:04:05"), cw[:8], cw[8:])
+	} else {
+		fmt.Fprintf(log, "%s CW 交換：SW 90 00、CW は変わらない（奇数 %x、偶数 %x）\n", time.Now().Format("15:04:05"), cw[:8], cw[8:])
+	}
 }
