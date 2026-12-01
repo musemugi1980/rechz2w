@@ -372,9 +372,36 @@ TS を復号しない。**ホスト側で MULTI2 復号をする（2026-12-01 �
   180B の場合も OFB の末尾を要求する）。
 - INT はロック待ちのあと・CW 交換のゴルーチンの前に 1 回送る。
   `--no-card-init` なら INT も CW 交換も MULTI2 もしない。
-  実機での確認はまだない（Docker VM で `--seed b` で録画し、
-  ffprobe で H.264 が復号できることと、映像・音声の PID が sc=0 に
-  なることを見る）。
+- 2026-12-01 18:24 の実機試行（895ce1b、ch27、--seed b）で INT が成功し、
+  CW 交換も 4 回とも SW 90 00 になった。映像・音声の PID の約 72% が
+  sc=0 になったが、ffprobe はまだデコードできなかった。ところが
+  ffprobe 全体（head なし）を見ると、ストリームは識別できている。
+  MPEG-2 ビデオ 1440x1080 29.97fps、AAC LC 48kHz、ARIB 字幕、
+  1seg は H.264 320x180 と AAC。つまり MULTI2 復号はほぼ正しく動いて
+  いて、システム鍵・CBC 初期値・奇数/偶数の対応・CBC・ペイロードの
+  位置は間違っていない（鍵が間違っていれば全部壊れて、コーデックは
+  識別できない）。残るエラー（MPEG-2 の "Invalid frame dimensions 0x0"、
+  H.264 の "non-existing PPS 0"、"PES packet size mismatch"、
+  "Packet corrupt"）の原因は、CW が取れる前に流れた約 28% の
+  パケット（DrainWhile でためた pre チャンクと、最初の CW 交換までの
+  最初の窓）が sc=2/3 のまま PES に混ざっていること。PES 1 個は
+  複数の TS パケットからなるため、1 個でもスクランブルされたままの
+  パケットが混ざると復号できない。SDT のサービス名の文字化けは
+  ffprobe が ARIB の文字コード（Shift-JIS 系）をそのまま出すためで、
+  復号の故障ではない。0x0D 系の「Could not find codec parameters」も
+  データ放送の PID で、想定内。
+- そのため、CW を録画の最初のパケットから使えるようにした（未コミット）。
+  `feedPreToExtractor`（cmd/rechz2w/main.go）は、DrainWhile でためた
+  pre チャンクを DES 復号して抽出器に先に流し、ECM を早めに見つける。
+  pre のチャンク自体はこのあと CaptureStreamBuffered がそのまま流すので、
+  ここでは抽出器にだけ流す。同じパケットを 2 回流しても抽出器は冪等。
+  cipher が nil（--seed calc）のときは何もしない。`startCWExchange` は
+  ゴルーチンを始める前に `ExchangeNow()` で最初の 1 回を同期的に交換する
+  （ECM があればここで CW が取れる）。これで pre チャンクと最初の窓の
+  パケットも復号される。残るのは、鍵の切り替わり際の CW の古さ（交換は
+  2 秒ごと）で、少数のパケットが古い CW で復号される可能性がある。
+  気になる場合は、交換の間隔を短くするか、ECM が変わったらすぐ交換する
+  ようにする（未対応）。
 
 ### KSPROPERTY の GUID が不明（2026-11-30 に判明）
 

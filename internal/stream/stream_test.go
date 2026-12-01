@@ -1611,3 +1611,58 @@ func TestCWExchangerFailureContinues(t *testing.T) {
 		t.Fatalf("失敗したのに CW がある")
 	}
 }
+
+func TestCWExchangerExchangeNow(t *testing.T) {
+	// ExchangeNow は、ゴルーチンを始める前に 1 回だけ同期的に交換する。
+	// ECM があればすぐ CW が取れ、変わっていなければ 2 回目は送らない。
+	// ECM がまだ無ければ何もしない。
+	ecm := make([]byte, 30)
+	for i := range ecm {
+		ecm[i] = byte(i)
+	}
+	src := &fakeECMSource{}
+	card := &fakeCWCard{cw: [16]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18}}
+	var log bytes.Buffer
+	x := NewCWExchanger(card, src)
+	x.Log = &log
+	// ECM が無ければ何もしない。
+	x.ExchangeNow()
+	if got := card.callCount(); got != 0 {
+		t.Fatalf("ECM が無ければ交換はしないはずが %d 回", got)
+	}
+	if _, ok := x.LatestCW(); ok {
+		t.Fatalf("交換していないのに CW がある")
+	}
+	// ECM が来たら、ExchangeNow ですぐ 1 回交換する。
+	src.set(ecm)
+	x.ExchangeNow()
+	if got := card.callCount(); got != 1 {
+		t.Fatalf("ExchangeNow で 1 回交換するはずが %d 回", got)
+	}
+	cw, ok := x.LatestCW()
+	if !ok {
+		t.Fatalf("ExchangeNow が成功したのに CW が取れない")
+	}
+	if cw != card.cw {
+		t.Fatalf("CW は % x のはずが % x", card.cw, cw)
+	}
+	// ECM が変わっていなければ、もう 1 回呼んでも送らない。
+	x.ExchangeNow()
+	if got := card.callCount(); got != 1 {
+		t.Fatalf("ECM が変わらなければ 2 回目は送らないはずが %d 回", got)
+	}
+	// そのあと Run を始めても、ECM が変わっていないので即座の交換はしない。
+	x.Interval = 30 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		x.Run(ctx)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	<-done
+	if got := card.callCount(); got != 1 {
+		t.Fatalf("Run の即座の交換も ECM が変わっていなければ送らないはずが %d 回", got)
+	}
+}

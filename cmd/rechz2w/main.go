@@ -225,6 +225,32 @@ func (e *ecmFeedWriter) Write(p []byte) (int, error) {
 	return e.w.Write(p)
 }
 
+// feedPreToExtractor は、DrainWhile でためた pre チャンクを抽出器に先に流す。
+// pre はロック待ちのあいだの TS（DES 暗号化されたまま）で、ECM（sc=0、
+// DES 復号で読める）が入っている。これをしないと、CW 交換は
+// CaptureStreamBuffered が始まってからでないと ECM を見られず、最初の
+// ティック（最大 2 秒後）まで CW が無い。そのあいだのパケットは
+// スクランブルされたまま PES に混ざり、MPEG-2 のシーケンスヘッダや
+// H.264 の SPS/PPS を壊して復号できなくなる（2026-12-01 の実機で確認）。
+// pre のチャンク自体はこのあと CaptureStreamBuffered がそのまま流すので、
+// ここでは抽出器にだけ流し、ファイルには書かない。同じパケットを 2 回
+// 流しても、抽出器は冪等（PAT・PMT は初回だけ記録し、ECM は変わった
+// ときだけ更新する）なので害はない。cipher が nil（--seed calc など、
+// DES 復号なし）のときは ECM が読めないので何もしない。
+func feedPreToExtractor(pre [][]byte, cipher *stream.StreamCipher, ext *ecm.Extractor) {
+	if cipher == nil {
+		return
+	}
+	aligner := &stream.Aligner{}
+	tmp := make([]byte, stream.PacketSize)
+	for _, chunk := range pre {
+		for _, p := range aligner.Feed(chunk) {
+			cipher.DecryptPacket(tmp, p)
+			ext.Feed(tmp)
+		}
+	}
+}
+
 // startCWExchange は、録画中の ECM→CW の交換を別のゴルーチンで始める。
 // cardObj が nil（--no-card-init）のときは何もしない（exchanger は nil）。
 // N(S) は、直前に送った INT（90 30）が残したカウンタをそのまま使う。
@@ -232,6 +258,9 @@ func (e *ecmFeedWriter) Write(p []byte) (int, error) {
 // （GetSystemKey が合わせたもの）になる。ここで SetNextNS(0) を呼ぶと、
 // 成功した INT のあとで最初の ECM が N(S)=0 になって再送扱いになるため、
 // 呼ばない。GetSystemKey を呼ばずにここを呼んではいけない。
+// 最初の 1 回は同期的に交換する。呼び出し側は、DrainWhile でためた
+// pre チャンクを抽出器に先に流してあるため、ECM があればここで CW が取れ、
+// CaptureStreamBuffered の最初のパケットから MULTI2 復号ができる。
 // 返す cancel を呼ぶと交換が止まる。呼び出し側は、録画のあとで cancel を
 // 呼ぶこと（defer でもよい）。exchanger は、MULTI2 復号のための
 // LatestCW の口として返す。
@@ -241,6 +270,7 @@ func startCWExchange(cardObj *card.Card, ext *ecm.Extractor) (*stream.CWExchange
 	}
 	exchanger := stream.NewCWExchanger(cardObj, ext)
 	exchanger.Log = os.Stderr
+	exchanger.ExchangeNow()
 	ctx, cancel := context.WithCancel(context.Background())
 	go exchanger.Run(ctx)
 	fmt.Fprintln(os.Stderr, "CW 交換を始めた（ECM→CW、約 2 秒ごと）。")
@@ -569,6 +599,10 @@ func runRecord(args []string) error {
 	if err != nil {
 		return err
 	}
+	// pre のチャンクを抽出器に先に流し、ECM を早めに見つける。
+	// こうしないと、最初の CW が取れるまで（最大 2 秒）パケットが
+	// スクランブルされたまま PES に混ざる。
+	feedPreToExtractor(pre, cipher, ext)
 	// INT（90 30）でシステム鍵と CBC 初期値を取る。CW 交換のゴルーチンを
 	// 始める前に送る。GetSystemKey は、カードの期待する N(S) で INT を送り、
 	// カウンタを CW 交換の最初の ECM に合う値に残す（成功すれば N(S)=1、
@@ -724,6 +758,10 @@ func runRecordCalc(b *board.Board, info *board.CustomerInfo, fe *frontend.Fronte
 	if err != nil {
 		return err
 	}
+	// pre のチャンクを抽出器に先に流す。計算シードでは DES を外して
+	// いないため、ECM は読めず何も起きない（feedPreToExtractor は
+	// cipher が nil なら何もしない）。
+	feedPreToExtractor(pre, nil, ext)
 	// INT（90 30）でシステム鍵と CBC 初期値を取る。CW 交換のゴルーチンを
 	// 始める前に送る。GetSystemKey は、カードの期待する N(S) で INT を送り、
 	// カウンタを CW 交換の最初の ECM に合う値に残す（成功すれば N(S)=1、

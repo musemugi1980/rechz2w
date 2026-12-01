@@ -791,6 +791,19 @@ func (x *CWExchanger) LatestCW() ([16]byte, bool) {
 	return x.lastCW, x.hasCW
 }
 
+// ExchangeNow は、ECM が前回の交換から変わっていれば 1 回だけ同期的に交換する。
+// Run のゴルーチンを始める前に呼ぶと、録画の最初のパケットから CW が使える。
+// 呼び出し側は、DrainWhile でためた pre チャンクを抽出器に先に流してあること
+// （ECM があればここで CW が取れる）。ECM がまだ来ていない、または
+// 変わっていないときは何もしない。失敗しても警告だけ出す。
+func (x *CWExchanger) ExchangeNow() {
+	log := x.Log
+	if log == nil {
+		log = io.Discard
+	}
+	x.exchangeOnce(log)
+}
+
 // Run は、ctx が止まるまで ECM→CW の交換をくり返す。
 // すぐに 1 回交換してから、Interval ごとにくり返す。
 // ECM がまだ来ていない、または前回と変わっていないときは送らない。
