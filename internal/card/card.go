@@ -485,6 +485,65 @@ func (c *Card) CardInfo() ([]byte, error) {
 	return c.Exchange(BuildT1Frame(0x00, 0x00, []byte{0x90, 0x32, 0x00, 0x00, 0x00}))
 }
 
+// SystemKeyInfo は INT（90 30）の応答から読んだ初期設定の値。
+type SystemKeyInfo struct {
+	// SystemKey はシステム鍵（32 バイト）。MULTI2 の鍵スケジュールに入れる。
+	SystemKey [32]byte
+	// InitCBC は CBC の初期値（8 バイト）。TS パケットごとの CBC の起点。
+	InitCBC [8]byte
+	// CardID はカードの番号（6 バイト）。診断用。
+	CardID uint64
+}
+
+// intFrame は INT の APDU（90 30 00 00 00）を T=1 の I ブロックにする。
+// PCB は 0x40（N(S)=1）に固定する。
+func intFrame() []byte {
+	return BuildT1Frame(0x00, 0x40, []byte{0x90, 0x30, 0x00, 0x00, 0x00})
+}
+
+// GetSystemKey は INT（90 30）をカードに送り、システム鍵と CBC 初期値を返す。
+// 応答の読み方（recfriio internal/bcas/bcas.go connect() と同じ）：
+// INF が 57 バイト以上で、r[4:6] が 0x2100、システム鍵が r[16:48]（32B）、
+// CBC 初期値が r[48:56]（8B）、カード番号が r[8:14]（6B）。
+// T=1 の N(S) について：この INT は、解除ラウンドの末尾で BlockWrite により
+// すでに一度送られている（その PCB も 0x40）。カードは次に N(S)=0 を
+// 待っているはずで、ここで N(S)=1 の I ブロックを送ると、T=1 の再送と
+// みなされて前回の INT 応答が返ってくるはずである（ISO 7816-3）。
+// そのため PCB は 0x40 に固定し、N(S) のカウンタは進めない。
+// こうすれば、続く CW 交換の最初の ECM が N(S)=0 になる実績ある順序
+// （INT(1) → ECM(0) → ECM(1)…）が崩れない。nextPCB() で N(S)=0 の
+// INT を送ると、カードは次に N(S)=1 を待つようになり、startCWExchange
+// の SetNextNS(0) とぶつかって最初の ECM が再送扱いになるため、
+// ここでは 0x40 固定を選ぶ。判断の記録は NOTES.md 参照。
+// 応答の PCB が 0x40 でない、短い、番号が 0x2100 でないときはエラーを返す。
+// 失敗しても、呼び出し側は警告だけで MULTI2 なしの録画にすればよい
+// （録画そのものは止めない）。
+func (c *Card) GetSystemKey() (SystemKeyInfo, error) {
+	var info SystemKeyInfo
+	resp, err := c.Exchange(intFrame())
+	if err != nil {
+		return info, fmt.Errorf("INT の交換: %w", err)
+	}
+	if len(resp) < 4+57 {
+		return info, fmt.Errorf("INT の応答は 61 バイト以上のはずが %d バイト（% x）", len(resp), resp)
+	}
+	if resp[1] != 0x40 {
+		return info, fmt.Errorf("INT の応答の PCB が 0x40 ではない（%#02x）", resp[1])
+	}
+	if int(resp[2])+4 != len(resp) {
+		return info, fmt.Errorf("INT の応答の LEN（%#02x）と長さ（%d バイト）が合わない", resp[2], len(resp))
+	}
+	inf := resp[3 : 3+int(resp[2])] // INF は 57 バイト以上。
+	if inf[4] != 0x21 || inf[5] != 0x00 {
+		return info, fmt.Errorf("INT の応答の番号が 0x2100 ではない（%02x %02x）", inf[4], inf[5])
+	}
+	copy(info.SystemKey[:], inf[16:48])
+	copy(info.InitCBC[:], inf[48:56])
+	info.CardID = uint64(inf[8])<<40 | uint64(inf[9])<<32 | uint64(inf[10])<<24 |
+		uint64(inf[11])<<16 | uint64(inf[12])<<8 | uint64(inf[13])
+	return info, nil
+}
+
 // PowerCycle は、電源を入れ直しても ATR が正しく受け取れないときの手順。
 // リセットのパルス、要求 0x23、要求 0x21 を送り直してから、もう一度 PowerOn する。
 func (c *Card) PowerCycle() ([]byte, error) {

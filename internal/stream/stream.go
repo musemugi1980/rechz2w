@@ -447,7 +447,7 @@ func TrySeeds(s *Starter, src StreamSource, ep uint8, seeds []Seed, trial time.D
 				continue
 			}
 		}
-		packets, _, err := CaptureStreamBuffered(bulk, pre, nil, trial, io.Discard, nil)
+		packets, _, err := CaptureStreamBuffered(bulk, pre, nil, nil, trial, io.Discard, nil)
 		bulk.Stop()
 		_ = s.Stop()
 		if err != nil {
@@ -669,7 +669,7 @@ func DrainWhile(stream ChunkStream, fn func() error) ([][]byte, error) {
 // DES の復号は cipher が nil でなければ行う。
 // 返り値は、書いたパケットの数と、読み出したバイト数。
 func CaptureStream(stream ChunkStream, cipher *StreamCipher, duration time.Duration, w io.Writer, onFirstChunk func()) (packets int, bytesRead int64, err error) {
-	return CaptureStreamBuffered(stream, nil, cipher, duration, w, onFirstChunk)
+	return CaptureStreamBuffered(stream, nil, cipher, nil, duration, w, onFirstChunk)
 }
 
 // CaptureStreamBuffered は CaptureStream と同じだが、pre のチャンクを先に
@@ -679,7 +679,9 @@ func CaptureStream(stream ChunkStream, cipher *StreamCipher, duration time.Durat
 // onFirstChunk は pre の先頭でも呼ぶ。
 // 受信の窓（duration）は、pre を流し終わってから数える。
 // pre が空なら CaptureStream と同じ。
-func CaptureStreamBuffered(stream ChunkStream, pre [][]byte, cipher *StreamCipher, duration time.Duration, w io.Writer, onFirstChunk func()) (packets int, bytesRead int64, err error) {
+// DES の復号（cipher）のあと、MULTI2 の復号（m2、nil ならしない）をする。
+// MULTI2 は DES を外したあとの TS パケットにかける（放送のスクランブル）。
+func CaptureStreamBuffered(stream ChunkStream, pre [][]byte, cipher *StreamCipher, m2 *Multi2Decryptor, duration time.Duration, w io.Writer, onFirstChunk func()) (packets int, bytesRead int64, err error) {
 	aligner := &Aligner{}
 	decrypted := make([]byte, PacketSize)
 	first := true
@@ -695,6 +697,9 @@ func CaptureStreamBuffered(stream ChunkStream, pre [][]byte, cipher *StreamCiphe
 			if cipher != nil {
 				cipher.DecryptPacket(decrypted, p)
 				p = decrypted
+			}
+			if m2 != nil {
+				m2.DecryptPacket(p)
 			}
 			if _, err := w.Write(p); err != nil {
 				return err

@@ -412,3 +412,135 @@ func TestProcessECMBadLength(t *testing.T) {
 		t.Fatalf("30 バイトではない ECM なのにエラーにならない")
 	}
 }
+
+func TestINTFrame(t *testing.T) {
+	// APDU は 90 30 00 00 00（5 バイト）。
+	// T=1 ブロックは 00 40 05 <APDU> LRC（9 バイト）。PCB は 0x40（N(S)=1）固定。
+	frame := intFrame()
+	want := []byte{0x00, 0x40, 0x05, 0x90, 0x30, 0x00, 0x00, 0x00, 0xe5}
+	if !bytes.Equal(frame, want) {
+		t.Fatalf("INT のフレームは % x のはずが % x", want, frame)
+	}
+	if !ValidateT1Frame(frame) {
+		t.Fatalf("INT のフレームの LRC が合わない")
+	}
+	// 書き込み値（ビット反転）は、mAgicTV 起動時キャプチャの解除ラウンド末尾の
+	// 9B バッチ（00 02 a0 09 0c 00 00 00 a7）と一致する。
+	if got := BitReverseBytes(frame); !bytes.Equal(got, []byte{0x00, 0x02, 0xa0, 0x09, 0x0c, 0x00, 0x00, 0x00, 0xa7}) {
+		t.Fatalf("INT のフレームの書き込み値は 00 02 a0 09 0c 00 00 00 a7 のはずが % x", got)
+	}
+}
+
+// testINTResponse は、INT の応答の T=1 ブロックを作る。
+// inf は 57 バイト以上の INF（r[4:6]=0x2100、r[16:48]=システム鍵、
+// r[48:56]=CBC 初期値、r[8:14]=カード番号）。
+func testINTResponse(pcb byte, inf []byte) []byte {
+	return BuildT1Frame(0x00, pcb, inf)
+}
+
+// testINTInf は、決まったシステム鍵・CBC 初期値・カード番号の INF（57 バイト）を作る。
+func testINTInf() ([]byte, [32]byte, [8]byte, uint64) {
+	var sysKey [32]byte
+	for i := range sysKey {
+		sysKey[i] = byte(i + 1)
+	}
+	initCBC := [8]byte{0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7}
+	cardID := uint64(0x010203040506)
+	inf := make([]byte, 57)
+	inf[2] = 0x00
+	inf[3] = 0x01
+	inf[4] = 0x21
+	inf[5] = 0x00
+	inf[6] = 0x00
+	inf[7] = 0xfe // CA システム ID（B-CAS）。
+	inf[8] = 0x01
+	inf[9] = 0x02
+	inf[10] = 0x03
+	inf[11] = 0x04
+	inf[12] = 0x05
+	inf[13] = 0x06
+	copy(inf[16:48], sysKey[:])
+	copy(inf[48:56], initCBC[:])
+	return inf, sysKey, initCBC, cardID
+}
+
+func TestGetSystemKey(t *testing.T) {
+	inf, wantSys, wantCBC, wantID := testINTInf()
+	fake := newFakeCard()
+	fake.resp = testINTResponse(0x40, inf)
+	fake.respOn = true
+	fake.regs[0x04] = 0x81
+	fake.regs[0x03] = byte(len(fake.resp))
+	mock := &usbfs.Mock{Handler: fake.handle}
+	c := New(asv5211.New(mock), 0x4a, 0x11)
+	c.Sleep = func(time.Duration) {}
+	info, err := c.GetSystemKey()
+	if err != nil {
+		t.Fatalf("GetSystemKey: %v", err)
+	}
+	if info.SystemKey != wantSys {
+		t.Fatalf("システム鍵は % x のはずが % x", wantSys, info.SystemKey)
+	}
+	if info.InitCBC != wantCBC {
+		t.Fatalf("CBC 初期値は % x のはずが % x", wantCBC, info.InitCBC)
+	}
+	if info.CardID != wantID {
+		t.Fatalf("カード番号は %012x のはずが %012x", wantID, info.CardID)
+	}
+	// PCB は 0x40（N(S)=1）固定。
+	if got := BitReverse(fake.sentPCB); got != 0x40 {
+		t.Fatalf("INT の PCB は 0x40 のはずが %#02x", got)
+	}
+	// N(S) のカウンタは進まない。次に送る I ブロックは N(S)=0 のまま。
+	if got := c.nextPCB(); got != 0x00 {
+		t.Fatalf("GetSystemKey のあとの N(S) は 0x00 のはずが %#02x", got)
+	}
+}
+
+func TestGetSystemKeyBadCode(t *testing.T) {
+	inf, _, _, _ := testINTInf()
+	inf[4] = 0x21
+	inf[5] = 0x01 // 0x2100 ではない。
+	fake := newFakeCard()
+	fake.resp = testINTResponse(0x40, inf)
+	fake.respOn = true
+	fake.regs[0x04] = 0x81
+	fake.regs[0x03] = byte(len(fake.resp))
+	mock := &usbfs.Mock{Handler: fake.handle}
+	c := New(asv5211.New(mock), 0x4a, 0x11)
+	c.Sleep = func(time.Duration) {}
+	if _, err := c.GetSystemKey(); err == nil {
+		t.Fatalf("応答の番号が 0x2100 でないのにエラーにならない")
+	}
+}
+
+func TestGetSystemKeyShort(t *testing.T) {
+	fake := newFakeCard()
+	// INF が 57 バイトに満たない短い応答。
+	fake.resp = BuildT1Frame(0x00, 0x40, make([]byte, 30))
+	fake.respOn = true
+	fake.regs[0x04] = 0x81
+	fake.regs[0x03] = byte(len(fake.resp))
+	mock := &usbfs.Mock{Handler: fake.handle}
+	c := New(asv5211.New(mock), 0x4a, 0x11)
+	c.Sleep = func(time.Duration) {}
+	if _, err := c.GetSystemKey(); err == nil {
+		t.Fatalf("短い応答なのにエラーにならない")
+	}
+}
+
+func TestGetSystemKeyBadPCB(t *testing.T) {
+	inf, _, _, _ := testINTInf()
+	fake := newFakeCard()
+	// 送るのは N(S)=1（PCB 0x40）なのに、応答の PCB が 0x00。
+	fake.resp = testINTResponse(0x00, inf)
+	fake.respOn = true
+	fake.regs[0x04] = 0x81
+	fake.regs[0x03] = byte(len(fake.resp))
+	mock := &usbfs.Mock{Handler: fake.handle}
+	c := New(asv5211.New(mock), 0x4a, 0x11)
+	c.Sleep = func(time.Duration) {}
+	if _, err := c.GetSystemKey(); err == nil {
+		t.Fatalf("応答の PCB が送った N(S) と合わないのにエラーにならない")
+	}
+}

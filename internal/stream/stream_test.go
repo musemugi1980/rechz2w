@@ -1279,7 +1279,7 @@ func TestRecordOrderStreamFirst(t *testing.T) {
 	var out bytes.Buffer
 	// record では 0x06 に初回チャンクのフックを使わない（フィルタ経路の
 	// 直後に 1 回送り済み）。nil を渡してもパケットが流れること。
-	packets, _, err := CaptureStreamBuffered(bulk, pre, nil, 5*time.Second, &out, nil)
+	packets, _, err := CaptureStreamBuffered(bulk, pre, nil, nil, 5*time.Second, &out, nil)
 	if err != nil {
 		t.Fatalf("CaptureStream: %v", err)
 	}
@@ -1367,7 +1367,7 @@ func TestDrainWhile(t *testing.T) {
 	// ストリームは閉じているので、時間切れの受信の窓はすぐ終わる。
 	var out bytes.Buffer
 	hooked := 0
-	packets, _, err := CaptureStreamBuffered(s, pre, nil, 5*time.Second, &out, func() { hooked++ })
+	packets, _, err := CaptureStreamBuffered(s, pre, nil, nil, 5*time.Second, &out, func() { hooked++ })
 	if err != nil {
 		t.Fatalf("CaptureStreamBuffered: %v", err)
 	}
@@ -1406,7 +1406,7 @@ func TestCaptureStreamBuffered(t *testing.T) {
 	s := &fakeStream{ch: ch}
 	var out bytes.Buffer
 	hooked := 0
-	packets, n, err := CaptureStreamBuffered(s, [][]byte{p1}, nil, 5*time.Second, &out, func() { hooked++ })
+	packets, n, err := CaptureStreamBuffered(s, [][]byte{p1}, nil, nil, 5*time.Second, &out, func() { hooked++ })
 	if err != nil {
 		t.Fatalf("CaptureStreamBuffered: %v", err)
 	}

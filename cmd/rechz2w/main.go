@@ -226,14 +226,15 @@ func (e *ecmFeedWriter) Write(p []byte) (int, error) {
 }
 
 // startCWExchange は、録画中の ECM→CW の交換を別のゴルーチンで始める。
-// cardObj が nil（--no-card-init）のときは何もしない。
+// cardObj が nil（--no-card-init）のときは何もしない（exchanger は nil）。
 // INT（90 30）は BlockWrite で送られていて、その PCB が 0x40（N(S)=1）
 // だったため、次は N(S)=0 から始める（SetNextNS(0)）。
 // 返す cancel を呼ぶと交換が止まる。呼び出し側は、録画のあとで cancel を
-// 呼ぶこと（defer でもよい）。
-func startCWExchange(cardObj *card.Card, ext *ecm.Extractor) context.CancelFunc {
+// 呼ぶこと（defer でもよい）。exchanger は、MULTI2 復号のための
+// LatestCW の口として返す。
+func startCWExchange(cardObj *card.Card, ext *ecm.Extractor) (*stream.CWExchanger, context.CancelFunc) {
 	if cardObj == nil {
-		return func() {}
+		return nil, func() {}
 	}
 	cardObj.SetNextNS(0)
 	exchanger := stream.NewCWExchanger(cardObj, ext)
@@ -241,7 +242,7 @@ func startCWExchange(cardObj *card.Card, ext *ecm.Extractor) context.CancelFunc 
 	ctx, cancel := context.WithCancel(context.Background())
 	go exchanger.Run(ctx)
 	fmt.Fprintln(os.Stderr, "CW 交換を始めた（ECM→CW、約 2 秒ごと）。")
-	return cancel
+	return exchanger, cancel
 }
 
 // initFrontend は、復調器の初期化だけをする（選局はまだしない）。
@@ -566,14 +567,34 @@ func runRecord(args []string) error {
 	if err != nil {
 		return err
 	}
+	// INT（90 30）でシステム鍵と CBC 初期値を取る。CW 交換のゴルーチンを
+	// 始める前に送る（カードの N(S) を動かさないため、GetSystemKey の
+	// コメント参照）。失敗しても警告だけで、MULTI2 なしで録画を続ける。
+	var sysKey *card.SystemKeyInfo
+	if cardObj != nil {
+		info, err := cardObj.GetSystemKey()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "INT（90 30）に失敗（警告。MULTI2 復号なしで録画する）: %v\n", err)
+		} else {
+			sysKey = &info
+			fmt.Fprintf(os.Stderr, "INT: システム鍵と CBC 初期値を取った（カード ID %012x）。\n", info.CardID)
+		}
+	}
 	// CW 交換（ECM→CW）を録画のあいだ約 2 秒ごとにくり返す。
 	// 別のゴルーチンで動き、録画を止めない。失敗しても警告だけで続ける。
 	// 受信のあとで止める。
-	stopCWExchange := startCWExchange(cardObj, ext)
+	exchanger, stopCWExchange := startCWExchange(cardObj, ext)
 	defer stopCWExchange()
+	// MULTI2 復号器（INT が取れて、CW 交換が動いているときだけ）。
+	// CW はパケットごとに LatestCW から最新のものを取る。
+	var m2 *stream.Multi2Decryptor
+	if sysKey != nil && exchanger != nil {
+		m2 = stream.NewMulti2Decryptor(sysKey.SystemKey[:], sysKey.InitCBC[:], exchanger.LatestCW)
+		m2.Log = os.Stderr
+	}
 	// 受信の窓（--duration）は、ロック待ちのあとから数える。
 	// ロック待ちのあいだに届いたチャンク（pre）は、窓の最初に流す。
-	packets, n, err := stream.CaptureStreamBuffered(bulk, pre, cipher, time.Duration(*durationSec)*time.Second, outWriter, nil)
+	packets, n, err := stream.CaptureStreamBuffered(bulk, pre, cipher, m2, time.Duration(*durationSec)*time.Second, outWriter, nil)
 	bulk.Stop()
 	stopCWExchange()
 	if err != nil {
@@ -699,14 +720,35 @@ func runRecordCalc(b *board.Board, info *board.CustomerInfo, fe *frontend.Fronte
 	if err != nil {
 		return err
 	}
+	// INT（90 30）でシステム鍵と CBC 初期値を取る。CW 交換のゴルーチンを
+	// 始める前に送る（カードの N(S) を動かさないため、GetSystemKey の
+	// コメント参照）。失敗しても警告だけで、MULTI2 なしで録画を続ける。
+	// 計算シードでは DES を外していないため、ECM が抽出できず CW も来ない
+	// ことが多いが、配線は通常の録画と同じにする。
+	var sysKey *card.SystemKeyInfo
+	if cardObj != nil {
+		info, err := cardObj.GetSystemKey()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "INT（90 30）に失敗（警告。MULTI2 復号なしで録画する）: %v\n", err)
+		} else {
+			sysKey = &info
+			fmt.Fprintf(os.Stderr, "INT: システム鍵と CBC 初期値を取った（カード ID %012x）。\n", info.CardID)
+		}
+	}
 	// CW 交換（ECM→CW）を録画のあいだ約 2 秒ごとにくり返す。
 	// 別のゴルーチンで動き、録画を止めない。失敗しても警告だけで続ける。
 	// 受信のあとで止める。
-	stopCWExchange := startCWExchange(cardObj, ext)
+	exchanger, stopCWExchange := startCWExchange(cardObj, ext)
 	defer stopCWExchange()
+	// MULTI2 復号器（INT が取れて、CW 交換が動いているときだけ）。
+	var m2 *stream.Multi2Decryptor
+	if sysKey != nil && exchanger != nil {
+		m2 = stream.NewMulti2Decryptor(sysKey.SystemKey[:], sysKey.InitCBC[:], exchanger.LatestCW)
+		m2.Log = os.Stderr
+	}
 	// 受信の窓（--duration）は、ロック待ちのあとから数える。
 	// ロック待ちのあいだに届いたチャンク（pre）は、窓の最初に流す。
-	packets, n, err := stream.CaptureStreamBuffered(bulk, pre, nil, time.Duration(durationSec)*time.Second, outWriter, nil)
+	packets, n, err := stream.CaptureStreamBuffered(bulk, pre, nil, m2, time.Duration(durationSec)*time.Second, outWriter, nil)
 	bulk.Stop()
 	stopCWExchange()
 	if err != nil {

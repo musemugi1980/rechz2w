@@ -329,6 +329,44 @@ STD-B25 の図 3-4 と recfriio の dataAt=8 で正しいことが確認済み�
 PMT の CA 記述子の走査（program_info と ES_info の両方、CA_PID は
 記述子の 4–5 バイト目）も確認済みで、変更なし。
 
+2026-12-01 の `--seed b` での実機試行で、答えが出た。CW 交換は
+3 回成功した（SW 90 00、奇数鍵が ECM ごとに変わる）が、映像・音声の
+PID はすべて sc=2/3 のままで、ffprobe は H.264 のストリームを見つけた
+ものの復号できなかった（"non-existing PPS 0 referenced"、
+"decode_slice_header error"、"no frame!"）。**チップは CW を中で使って
+TS を復号しない。**ホスト側で MULTI2 復号をする（2026-12-01 に実装、
+未コミット）。
+- INT（90 30）は `card.GetSystemKey()` で送る。応答の読み方は
+  recfriio の `internal/bcas/bcas.go connect()` と同じ（INF 57 バイト
+  以上、r[4:6]=0x2100、システム鍵 r[16:48]、CBC 初期値 r[48:56]、
+  カード番号 r[8:14]）。T=1 のフレームは `00 40 05 90 30 00 00 00 e5`
+  で、解除ラウンド末尾の 9B バッチの書き込み値と一致する。
+  （CW_PATH_ANALYSIS.md §6 の表は、正規形の LRC を `a7` と書いているが
+  正しくは `e5` である。ワイヤ値 `a7` をビット反転すると `e5` になる。）
+- INT の N(S) は判断の分かれるところで、PCB を 0x40（N(S)=1）に固定し、
+  カウンタは進めないことにした。解除ラウンドの末尾で BlockWrite により
+  INT（PCB 0x40）がすでに送られているため、カードは次に N(S)=0 を
+  待っている。ここで N(S)=1 を送ると T=1 の再送とみなされて前回の
+  INT 応答が返ってくるはずで、続く CW 交換の最初の ECM が N(S)=0 になる
+  実績ある順序が崩れない。nextPCB() で N(S)=0 の INT を送ると、カードは
+  次に N(S)=1 を待つようになり、startCWExchange の SetNextNS(0) と
+  ぶつかって最初の ECM が再送扱いになる。INT が失敗しても警告だけで、
+  MULTI2 なしで録画を続ける。
+- MULTI2 は `internal/multi2`（arib25 の multi2.c の移植。
+  recfriio の Go 移植をそのまま写した。ライセンスは arib25 の条件で、
+  パッケージのコメントと `arib25-LICENSE.txt` に記録）。
+  TS パケットへの配線は `internal/stream.Multi2Decryptor` で、
+  `CaptureStreamBuffered` が DES のあとにかける。CW はパケットごとに
+  `LatestCW()` から最新のものを取る。末尾の 8 バイト未満の部分は、
+  ARIB STD-B25 どおり OFB で復号する（recfriio の multi2.Decrypt と
+  同じ。末尾を残すと PES が壊れる。recfriio の試験ベクタの 13B・1B・
+  180B の場合も OFB の末尾を要求する）。
+- INT はロック待ちのあと・CW 交換のゴルーチンの前に 1 回送る。
+  `--no-card-init` なら INT も CW 交換も MULTI2 もしない。
+  実機での確認はまだない（Docker VM で `--seed b` で録画し、
+  ffprobe で H.264 が復号できることと、映像・音声の PID が sc=0 に
+  なることを見る）。
+
 ### KSPROPERTY の GUID が不明（2026-11-30 に判明）
 
 解除関数は、IOCTL ではなく KSPROPERTY（`IOCTL_KS_PROPERTY` 0x2F0003 +
