@@ -2,7 +2,6 @@ package frontend
 
 import (
 	"bytes"
-	"strings"
 	"testing"
 	"time"
 
@@ -129,8 +128,6 @@ func TestTuneSteps(t *testing.T) {
 		{0x30, 0x1f, 0x08},
 		{0x30, 0x01, 0x40},
 		{0x30, 0x23, 0x4c},
-		{0xc0, 0x14},
-		{0xc0, 0x15},
 		{0x80, 0x05, 0x00, 0x00},
 	}
 	if len(writes) != len(want) {
@@ -213,62 +210,60 @@ func mockDemodRead(values map[byte][]byte) *usbfs.Mock {
 	}}
 }
 
-// mockTunerRead は、チューナーのレジスタ読み出しに決まった値を返す Mock。
-// [0xc0, reg] の書き込みのあとの 0x19 の読み出しで、reg に応じた値を返す。
-// mockDemodRead と同じ仕組みで、追うアドレスが 0x30 ではなく 0xc0。
-func mockTunerRead(values map[byte][]byte) *usbfs.Mock {
-	var lastReg byte
-	return &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
-		if c.Request == asv5211.ReqI2CFill && len(c.Data)-1 == 2 {
-			// [0xc0, reg] の 2 バイトの溜め送り。
-			if byte(c.Value>>8) == 0xc0 {
-				lastReg = byte(c.Index)
+// TestTuneReinitializesDemod34 は、Tune が 0x34（チューナー1）のとき
+// 選局の直前（電源 on の直後）に復調器初期化表をもう一度実行することと、
+// 0x30 のときはしないことを確かめる。
+func TestTuneReinitializesDemod34(t *testing.T) {
+	mock := &usbfs.Mock{}
+	f := New(asv5211.New(mock), 0x34)
+	f.Sleep = func(time.Duration) {}
+	if err := f.Tune(557142857); err != nil {
+		t.Fatalf("Tune(0x34): %v", err)
+	}
+	writes := tuneWrites(t, mock.Calls)
+	count := func(want []byte) int {
+		n := 0
+		for _, w := range writes {
+			if bytes.Equal(w, want) {
+				n++
 			}
 		}
-		out := make([]byte, len(c.Data))
-		if len(out) > 0 {
-			out[0] = 1
+		return n
+	}
+	// 初期化表の先頭行 [0x34, 0x03, 0x80] が 1 回（選局直前の再初期化）。
+	if got := count([]byte{0x34, 0x03, 0x80}); got != 1 {
+		t.Fatalf("0x34 の Tune で初期化表 [0x03, 0x80] は 1 回のはずが %d 回", got)
+	}
+	// 再初期化は電源 on の直後、0x1e=0xa8 の前にあること。
+	powerOn := -1
+	reinit := -1
+	for i, w := range writes {
+		if bytes.Equal(w, []byte{0x80, 0x05, 0x03, 0x00}) && powerOn < 0 {
+			powerOn = i
 		}
-		if c.Request == asv5211.ReqRawI2CRead {
-			if v, ok := values[lastReg]; ok {
-				copy(out[1:], v)
-			}
+		if bytes.Equal(w, []byte{0x34, 0x03, 0x80}) && reinit < 0 {
+			reinit = i
 		}
-		return out, nil
-	}}
-}
-
-// TestTuneReadsBackFreqRegisters は、Tune が周波数レジスタ 0x14/0x15 を
-// 生 I2C で読み返してログに出すことを確かめる。
-// チューナー 1 がロックしない原因の切り分け：リレー経由の書き込みが
-// 届いていなければ、読み返しは期待値と食い違う。
-func TestTuneReadsBackFreqRegisters(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		lo   byte
-		hi   byte
-		want string
-	}{
-		{"一致", 0x49, 0x8b, "0x14=0x49（期待 0x49）、0x15=0x8b（期待 0x8b）"},
-		{"不一致", 0x00, 0x00, "0x14=0x00（期待 0x49）、0x15=0x00（期待 0x8b）"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			mock := mockTunerRead(map[byte][]byte{
-				0x00: {0x00, 0x00, 0x00, 0x00},
-				0x14: {tc.lo},
-				0x15: {tc.hi},
-			})
-			f := New(asv5211.New(mock), 0x30)
-			f.Sleep = func(time.Duration) {}
-			var log bytes.Buffer
-			f.Log = &log
-			if err := f.Tune(557142857); err != nil {
-				t.Fatalf("Tune: %v", err)
-			}
-			if !strings.Contains(log.String(), tc.want) {
-				t.Fatalf("読み返しのログに %q がない：%q", tc.want, log.String())
-			}
-		})
+	}
+	if powerOn < 0 || reinit != powerOn+1 {
+		t.Fatalf("再初期化は電源 on（書き込み %d）の直後（%d）のはずが %d", powerOn, powerOn+1, reinit)
+	}
+	// 0x30 は再初期化しない。
+	mock30 := &usbfs.Mock{}
+	f30 := New(asv5211.New(mock30), 0x30)
+	f30.Sleep = func(time.Duration) {}
+	if err := f30.Tune(557142857); err != nil {
+		t.Fatalf("Tune(0x30): %v", err)
+	}
+	writes30 := tuneWrites(t, mock30.Calls)
+	n30 := 0
+	for _, w := range writes30 {
+		if bytes.Equal(w, []byte{0x30, 0x03, 0x80}) {
+			n30++
+		}
+	}
+	if n30 != 0 {
+		t.Fatalf("0x30 の Tune で初期化表 [0x03, 0x80] は 0 回のはずが %d 回", n30)
 	}
 }
 

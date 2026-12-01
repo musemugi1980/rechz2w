@@ -216,6 +216,25 @@ func (f *Frontend) Init() error {
 	return nil
 }
 
+// ReinitDemod は復調器初期化表をもう一度実行する。
+// ベンダー（mAgicTV）は 0x30 も 0x34 も初期化表を 2 回実行しているが、
+// rechz2w は Init で 0x34 だけ 2 回にしている（7fa927a）。
+// それでもチューナー 1 がロックしないため、選局の直前（電源 on の直後）に
+// もう一度実行する探り。Init から選局までのあいだに復調器の状態が
+// 崩れるなら、直前の再初期化で直るはず。チューナー 0 は再初期化なしで
+// ロックするため、0x34 のときだけ行う。
+func (f *Frontend) ReinitDemod() error {
+	if f.DemodAddr != 0x34 {
+		return nil
+	}
+	for _, kv := range demodInitTable {
+		if err := f.demodWrite(kv[0], kv[1]); err != nil {
+			return fmt.Errorf("復調器再初期化（0x%02x）: %w", kv[0], err)
+		}
+	}
+	return nil
+}
+
 // Tune は周波数 hz に選局する。9 ステップは、HZ2W で実機ロックを再現した手順と、
 // recgvmvp の sonylj.TuneISDBT の両方で同じものである。
 // 前後には、mAgicTV 起動時の USB キャプチャのチューン（MTV_START_CAPTURE_ANALYSIS.md §6.1）の
@@ -248,6 +267,11 @@ func (f *Frontend) Tune(hz uint32) error {
 	w := func(b ...byte) error { return f.bridge.I2CWrite(rawI2CTarget, b) }
 	if err := w(powerChip, 0x05, 0x03, 0x00); err != nil {
 		return fmt.Errorf("電源（0x80）: %w", err)
+	}
+	// 3.5 0x34（チューナー1）のときは、選局の直前に復調器初期化表を
+	// もう一度実行する（ReinitDemod の注釈を参照）。電源 on の直後に行う。
+	if err := f.ReinitDemod(); err != nil {
+		return err
 	}
 	// 4. 復調器 0x1e=0xa8、0x1f=0xa8（初期化表の値を復帰させるものとみられる）。
 	if err := f.demodWrite(reg1E, 0xa8); err != nil {
@@ -296,18 +320,6 @@ func (f *Frontend) Tune(hz uint32) error {
 	}
 	if err := f.demodWrite(regAGC23, 0x4c); err != nil {
 		return fmt.Errorf("選局の書き込み（reg 0x23）: %w", err)
-	}
-	// 7.5 周波数レジスタの読み返し：チューナー 0x14/0x15 を生 I2C で
-	// 直接読み、リレー（0xfe）経由の書き込みが届いたか確かめる。
-	// チューナー 1 がロックしない原因の切り分け。直接読みは復調器を
-	// 通らないので、リレーが壊れていても読める。読みに失敗しても
-	// 選局は続ける（ロックの成否は WaitLock が決める）。
-	lo, errLo := f.bridge.RawI2CWriteRead(rawI2CTarget, []byte{tunerAddr, 0x14}, 1)
-	hi, errHi := f.bridge.RawI2CWriteRead(rawI2CTarget, []byte{tunerAddr, 0x15}, 1)
-	if errLo != nil || errHi != nil {
-		fmt.Fprintf(f.Log, "チューナー周波数レジスタの読み返しに失敗（0x14: %v、0x15: %v）。\n", errLo, errHi)
-	} else {
-		fmt.Fprintf(f.Log, "チューナー周波数レジスタの読み返し：0x14=0x%02x（期待 0x%02x）、0x15=0x%02x（期待 0x%02x）。\n", lo[0], byte(n), hi[0], byte(n>>8))
 	}
 	// 8. 電源 off（生 I2C [0x80, 0x05, 0x00, 0x00]）。
 	if err := w(powerChip, 0x05, 0x00, 0x00); err != nil {
