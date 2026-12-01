@@ -304,7 +304,22 @@ func startCWExchange(cardObj *card.Card, ext *ecm.Extractor) (*stream.CWExchange
 // initFrontend は、復調器の初期化だけをする（選局はまだしない）。
 // ベンダーの順序では解除ラウンドが選局より前に来るため、
 // record では init → 解除 → 選局の順にする。
+// チューナー 1（0x34）のときは、ベンダー（mAgicTV）の順序に合わせて
+// 0x30 の復調器も先に初期化する。ベンダーは 0x30（122.031s）→
+// 0x34（123.000s）の順に両方初期化しており、0x34 が 0x30 の初期化で
+// 整う共有の状態に依存している可能性がある。rechz2w はこれまで
+// チューナー 1 のときに 0x34 しか初期化せず、ロックしなかった
+// （0x80=0xaf、0xb0=0xa0 のまま）。
 func initFrontend(b *board.Board, skipDemodInit bool) (*frontend.Frontend, error) {
+	if b.Tuner().DemodAddr() == 0x34 {
+		f0 := frontend.New(b.Bridge(), board.Tuner(0).DemodAddr())
+		f0.SkipDemodInit = skipDemodInit
+		f0.Log = os.Stderr
+		fmt.Fprintln(os.Stderr, "0x30 の復調器も先に初期化する（チューナー 1 のため）。")
+		if err := f0.Init(); err != nil {
+			return nil, err
+		}
+	}
 	f := frontend.New(b.Bridge(), b.Tuner().DemodAddr())
 	f.SkipDemodInit = skipDemodInit
 	f.Log = os.Stderr
