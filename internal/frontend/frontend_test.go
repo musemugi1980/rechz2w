@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 	"time"
 
@@ -128,6 +129,8 @@ func TestTuneSteps(t *testing.T) {
 		{0x30, 0x1f, 0x08},
 		{0x30, 0x01, 0x40},
 		{0x30, 0x23, 0x4c},
+		{0xc0, 0x14},
+		{0xc0, 0x15},
 		{0x80, 0x05, 0x00, 0x00},
 	}
 	if len(writes) != len(want) {
@@ -208,6 +211,65 @@ func mockDemodRead(values map[byte][]byte) *usbfs.Mock {
 		}
 		return out, nil
 	}}
+}
+
+// mockTunerRead は、チューナーのレジスタ読み出しに決まった値を返す Mock。
+// [0xc0, reg] の書き込みのあとの 0x19 の読み出しで、reg に応じた値を返す。
+// mockDemodRead と同じ仕組みで、追うアドレスが 0x30 ではなく 0xc0。
+func mockTunerRead(values map[byte][]byte) *usbfs.Mock {
+	var lastReg byte
+	return &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+		if c.Request == asv5211.ReqI2CFill && len(c.Data)-1 == 2 {
+			// [0xc0, reg] の 2 バイトの溜め送り。
+			if byte(c.Value>>8) == 0xc0 {
+				lastReg = byte(c.Index)
+			}
+		}
+		out := make([]byte, len(c.Data))
+		if len(out) > 0 {
+			out[0] = 1
+		}
+		if c.Request == asv5211.ReqRawI2CRead {
+			if v, ok := values[lastReg]; ok {
+				copy(out[1:], v)
+			}
+		}
+		return out, nil
+	}}
+}
+
+// TestTuneReadsBackFreqRegisters は、Tune が周波数レジスタ 0x14/0x15 を
+// 生 I2C で読み返してログに出すことを確かめる。
+// チューナー 1 がロックしない原因の切り分け：リレー経由の書き込みが
+// 届いていなければ、読み返しは期待値と食い違う。
+func TestTuneReadsBackFreqRegisters(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		lo   byte
+		hi   byte
+		want string
+	}{
+		{"一致", 0x49, 0x8b, "0x14=0x49（期待 0x49）、0x15=0x8b（期待 0x8b）"},
+		{"不一致", 0x00, 0x00, "0x14=0x00（期待 0x49）、0x15=0x00（期待 0x8b）"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := mockTunerRead(map[byte][]byte{
+				0x00: {0x00, 0x00, 0x00, 0x00},
+				0x14: {tc.lo},
+				0x15: {tc.hi},
+			})
+			f := New(asv5211.New(mock), 0x30)
+			f.Sleep = func(time.Duration) {}
+			var log bytes.Buffer
+			f.Log = &log
+			if err := f.Tune(557142857); err != nil {
+				t.Fatalf("Tune: %v", err)
+			}
+			if !strings.Contains(log.String(), tc.want) {
+				t.Fatalf("読み返しのログに %q がない：%q", tc.want, log.String())
+			}
+		})
+	}
 }
 
 func TestLock(t *testing.T) {

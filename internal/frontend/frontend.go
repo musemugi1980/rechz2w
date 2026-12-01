@@ -297,6 +297,18 @@ func (f *Frontend) Tune(hz uint32) error {
 	if err := f.demodWrite(regAGC23, 0x4c); err != nil {
 		return fmt.Errorf("選局の書き込み（reg 0x23）: %w", err)
 	}
+	// 7.5 周波数レジスタの読み返し：チューナー 0x14/0x15 を生 I2C で
+	// 直接読み、リレー（0xfe）経由の書き込みが届いたか確かめる。
+	// チューナー 1 がロックしない原因の切り分け。直接読みは復調器を
+	// 通らないので、リレーが壊れていても読める。読みに失敗しても
+	// 選局は続ける（ロックの成否は WaitLock が決める）。
+	lo, errLo := f.bridge.RawI2CWriteRead(rawI2CTarget, []byte{tunerAddr, 0x14}, 1)
+	hi, errHi := f.bridge.RawI2CWriteRead(rawI2CTarget, []byte{tunerAddr, 0x15}, 1)
+	if errLo != nil || errHi != nil {
+		fmt.Fprintf(f.Log, "チューナー周波数レジスタの読み返しに失敗（0x14: %v、0x15: %v）。\n", errLo, errHi)
+	} else {
+		fmt.Fprintf(f.Log, "チューナー周波数レジスタの読み返し：0x14=0x%02x（期待 0x%02x）、0x15=0x%02x（期待 0x%02x）。\n", lo[0], byte(n), hi[0], byte(n>>8))
+	}
 	// 8. 電源 off（生 I2C [0x80, 0x05, 0x00, 0x00]）。
 	if err := w(powerChip, 0x05, 0x00, 0x00); err != nil {
 		return fmt.Errorf("電源（0x80）を戻す: %w", err)
