@@ -2,7 +2,9 @@ package stream
 
 import (
 	"bytes"
+	"errors"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -330,15 +332,19 @@ func TestStartSequence(t *testing.T) {
 }
 
 // fakeStream は Capture の試験用の受信。決まったチャンクを流して閉じる。
+// stats は、試験で決めた受信の統計（Stats の試験用）。
 type fakeStream struct {
-	ch chan []byte
+	ch    chan []byte
+	stats StreamStats
 }
 
 func (f *fakeStream) Chunks() <-chan []byte { return f.ch }
 func (f *fakeStream) Stop()                 {}
+func (f *fakeStream) Stats() StreamStats    { return f.stats }
 
 type fakeSource struct {
 	chunks [][]byte
+	stats  StreamStats
 }
 
 func (f *fakeSource) StartStream(endpoint uint8, count, size, queue int) (ChunkStream, error) {
@@ -347,7 +353,7 @@ func (f *fakeSource) StartStream(endpoint uint8, count, size, queue int) (ChunkS
 		ch <- c
 	}
 	close(ch)
-	return &fakeStream{ch: ch}, nil
+	return &fakeStream{ch: ch, stats: f.stats}, nil
 }
 
 func TestCapture(t *testing.T) {
@@ -429,12 +435,19 @@ func TestLookupSeed(t *testing.T) {
 
 // sequenceSource は TrySeeds の試験用の受信。StartStream が呼ばれるたびに、
 // 次のチャンクの組を流して閉じる。組が尽きたら空のまま閉じる。
+// stats は、試験で決めた受信の統計。onStart は、StartStream が呼ばれるたびに
+// 呼ぶフック（呼び出し順の試験用。nil なら呼ばない）。
 type sequenceSource struct {
-	sets [][]byte
-	n    int
+	sets    [][]byte
+	stats   StreamStats
+	onStart func()
+	n       int
 }
 
 func (s *sequenceSource) StartStream(endpoint uint8, count, size, queue int) (ChunkStream, error) {
+	if s.onStart != nil {
+		s.onStart()
+	}
 	var chunks [][]byte
 	if s.n < len(s.sets) {
 		chunks = [][]byte{s.sets[s.n]}
@@ -445,7 +458,7 @@ func (s *sequenceSource) StartStream(endpoint uint8, count, size, queue int) (Ch
 		ch <- c
 	}
 	close(ch)
-	return &fakeStream{ch: ch}, nil
+	return &fakeStream{ch: ch, stats: s.stats}, nil
 }
 
 func packetOf(fill byte) []byte {
@@ -500,7 +513,19 @@ func TestTrySeeds(t *testing.T) {
 	// 1 回目は 0 パケット、2 回目は 2 パケット、3 回目は呼ばれないはず。
 	empty := []byte{0x00, 0x01, 0x02}
 	two := append(packetOf(0x11), packetOf(0x22)...)
-	src := &sequenceSource{sets: [][]byte{empty, two, packetOf(0x33)}}
+	// StartStream が呼ばれるたびに、その時点の 0x04（フィルタ表の読み出し）の
+	// 回数を記録する。受信はフィルタ経路の前に始めるため、試行 1 回目では
+	// 0 回、2 回目では 1 回（1 回目のフィルタ経路の分）のはず。
+	var startFilterReads []int
+	src := &sequenceSource{sets: [][]byte{empty, two, packetOf(0x33)}, onStart: func() {
+		n := 0
+		for _, c := range mock.Calls {
+			if c.Request == asv5211.ReqFilterRead {
+				n++
+			}
+		}
+		startFilterReads = append(startFilterReads, n)
+	}}
 	seeds := []Seed{
 		{Name: "calc:table2:1", Seed: [16]byte{0x01}},
 		{Name: "calc:table1:1", Seed: [16]byte{0x02}},
@@ -527,6 +552,16 @@ func TestTrySeeds(t *testing.T) {
 	for i, want := range [][2]int{{54, 0}, {108, 1}} {
 		if (*tuneChecks)[i] != want {
 			t.Fatalf("試行 %d の選局はガード付き %d 回・0x04 %d 回のときのはずが %v", i, want[0], want[1], (*tuneChecks)[i])
+		}
+	}
+	// 受信の開始は試行ごとに 1 回、フィルタ経路の前に呼ばれていること
+	// （1 回目：0x04 は 0 回、2 回目：0x04 は 1 回）。
+	if len(startFilterReads) != 2 {
+		t.Fatalf("受信の開始は 2 回のはずが %d 回", len(startFilterReads))
+	}
+	for i, want := range []int{0, 1} {
+		if startFilterReads[i] != want {
+			t.Fatalf("試行 %d の受信の開始は 0x04 が %d 回のときのはずが %d 回", i, want, startFilterReads[i])
 		}
 	}
 	if results[0].Packets != 0 || results[0].Row != "calc:table2:1" {
@@ -641,6 +676,89 @@ func TestCaptureWithHook(t *testing.T) {
 	}
 	if hooked != 0 {
 		t.Fatalf("チャンクが無ければフックは呼ばれないはずが %d 回", hooked)
+	}
+}
+
+func TestCaptureStream(t *testing.T) {
+	two := append(packetOf(0x11), packetOf(0x22)...)
+	src := &fakeSource{chunks: [][]byte{two}, stats: StreamStats{Errors: 2, LastError: errors.New("パイプが壊れた"), Dropped: 1}}
+	// ストリームは呼び出し側が開始し、呼び出し側が止める。
+	s, err := src.StartStream(0x81, 8, 4096, 8)
+	if err != nil {
+		t.Fatalf("StartStream: %v", err)
+	}
+	var out bytes.Buffer
+	hooked := 0
+	packets, n, err := CaptureStream(s, nil, 5*time.Second, &out, func() { hooked++ })
+	if err != nil {
+		t.Fatalf("CaptureStream: %v", err)
+	}
+	if packets != 2 {
+		t.Fatalf("パケットは 2 個のはずが %d 個", packets)
+	}
+	if n != int64(len(two)) {
+		t.Fatalf("読み出しは %d バイトのはずが %d バイト", len(two), n)
+	}
+	if hooked != 1 {
+		t.Fatalf("フックは初回チャンクで 1 回だけのはずが %d 回", hooked)
+	}
+	// 統計は Stop のあとで読む。
+	s.Stop()
+	got := s.Stats()
+	if got.Errors != 2 || got.Dropped != 1 || got.LastError == nil || got.LastError.Error() != "パイプが壊れた" {
+		t.Fatalf("統計が違う: %+v", got)
+	}
+	// 0 パケットのときの診断の 1 行に、失敗・破棄の数が入ること。
+	if want := "URB の失敗 2 回"; !strings.Contains(got.String(), want) {
+		t.Fatalf("統計の表示に %q が無いはずがない: %s", want, got.String())
+	}
+	if want := "パイプが壊れた"; !strings.Contains(got.String(), want) {
+		t.Fatalf("統計の表示に %q が無いはずがない: %s", want, got.String())
+	}
+	if want := "破棄 1 回"; !strings.Contains(got.String(), want) {
+		t.Fatalf("統計の表示に %q が無いはずがない: %s", want, got.String())
+	}
+}
+
+func TestTrySeedsStats(t *testing.T) {
+	// 0x1a の nonce は固定の値を返す。
+	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+		if c.Request == asv5211.ReqNonce {
+			out := make([]byte, 16)
+			for i := range out {
+				out[i] = byte(i)
+			}
+			return out, nil
+		}
+		out := make([]byte, len(c.Data))
+		if len(out) > 0 {
+			out[0] = 1
+		}
+		return out, nil
+	}}
+	starter := NewStarter(asv5211.New(mock), 0x4a)
+	// どの候補でも 0 パケット（空のチャンク）。受信の統計は 0 ではない値を入れる。
+	src := &sequenceSource{
+		sets:  [][]byte{{0x00}, {0x00}},
+		stats: StreamStats{Errors: 3, LastError: errors.New("パイプが壊れた"), Dropped: 1},
+	}
+	seeds := []Seed{
+		{Name: "calc:table2:1", Seed: [16]byte{0x01}},
+		{Name: "calc:table1:1", Seed: [16]byte{0x02}},
+	}
+	var log bytes.Buffer
+	winner, results := TrySeeds(starter, src, 0x81, seeds, 5*time.Second, &log, nil)
+	if winner != nil {
+		t.Fatalf("どの候補でも流れないはずが、勝者が %s", winner.Name)
+	}
+	if len(results) != 2 {
+		t.Fatalf("試行は 2 回のはずが %d 回", len(results))
+	}
+	// 0 パケットの試行では、受信の統計がログに出ること。
+	for _, want := range []string{"バルク受信の統計", "URB の失敗 3 回", "パイプが壊れた", "破棄 1 回"} {
+		if !strings.Contains(log.String(), want) {
+			t.Fatalf("ログに %q が無いはずがない: %s", want, log.String())
+		}
 	}
 }
 
@@ -975,5 +1093,106 @@ func TestRecordOrder(t *testing.T) {
 	if !(iInitFirst < iSeedFirst && iSeedFirst < iGuardLast && iGuardLast < iTune10 && iTune10 < iTuneStep1 && iTuneStep1 < iLockPollLast && iLockPollLast < iFilter) {
 		t.Fatalf("record の順序が違う（初期化 %d、シード %d、解除末尾 %d、10B %d、ステップ 1 %d、ロック待ち %d、フィルタ %d）",
 			iInitFirst, iSeedFirst, iGuardLast, iTune10, iTuneStep1, iLockPollLast, iFilter)
+	}
+}
+
+func TestRecordOrderStreamFirst(t *testing.T) {
+	nonce := make([]byte, 16)
+	for i := range nonce {
+		nonce[i] = byte(i)
+	}
+	// 復調器 0x30 の読み出しに決まった値を返す Mock。
+	// [0x30, reg] の 2 バイトの溜め送りのあとの 0x19 の読み出しで、
+	// 0x80=0x00、0xb0=0xa9（ロック）を返す。
+	// チューナー直接 I2C の確認 [0xc0, 0x00] の読み出しは 0 を返す。
+	var lastReg byte = 0xff
+	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+		if c.Request == asv5211.ReqNonce {
+			return append([]byte(nil), nonce...), nil
+		}
+		if c.Request == asv5211.ReqI2CFill && len(c.Data)-1 == 2 {
+			if byte(c.Value>>8) == 0x30 {
+				lastReg = byte(c.Index)
+			} else {
+				lastReg = 0xff
+			}
+		}
+		out := make([]byte, len(c.Data))
+		if len(out) > 0 {
+			out[0] = 1
+		}
+		if c.Request == asv5211.ReqRawI2CRead {
+			switch lastReg {
+			case 0x80:
+				out[1] = 0x00
+			case 0xb0:
+				out[1] = 0xa9
+			}
+		}
+		return out, nil
+	}}
+	br := asv5211.New(mock)
+	f := frontend.New(br, 0x30)
+	f.Sleep = func(time.Duration) {}
+	s := NewStarter(br, 0x4a)
+	s.Channel = 0
+	s.Sleep = func(time.Duration) {}
+	sd, err := LookupSeed("c")
+	if err != nil {
+		t.Fatalf("LookupSeed: %v", err)
+	}
+	// record の順序：初期化→解除→選局・ロック→受信の開始→フィルタ経路。
+	if err := f.Init(); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	if err := s.Unlock(sd); err != nil {
+		t.Fatalf("Unlock: %v", err)
+	}
+	if err := f.Tune(557142857); err != nil {
+		t.Fatalf("Tune: %v", err)
+	}
+	if _, _, err := f.WaitLock(5 * time.Second); err != nil {
+		t.Fatalf("WaitLock: %v", err)
+	}
+	// バルク受信をフィルタ経路の前に始める。始めた時点の USB 呼び出し数を記録する。
+	startAt := len(mock.Calls)
+	two := append(packetOf(0x11), packetOf(0x22)...)
+	src := &fakeSource{chunks: [][]byte{two}}
+	bulk, err := src.StartStream(0x81, 8, 4096, 8)
+	if err != nil {
+		t.Fatalf("StartStream: %v", err)
+	}
+	if err := s.FilterPathStart(); err != nil {
+		t.Fatalf("FilterPathStart: %v", err)
+	}
+	// フィルタ表の読み出し（0x04）は、受信の開始よりあとであること。
+	// startAt は受信の開始時点の呼び出し数なので、それより前の
+	// 位置（インデックス < startAt）にフィルタの読み出しがあってはならない。
+	iFilter := findCall(mock.Calls, func(c usbfs.ControlCall) bool {
+		return c.Request == asv5211.ReqFilterRead
+	})
+	if iFilter < 0 {
+		t.Fatalf("フィルタ表の読み出しが見つからない")
+	}
+	if iFilter < startAt {
+		t.Fatalf("フィルタ経路は受信の開始よりあとのはず（受信の開始 %d、フィルタ %d）", startAt, iFilter)
+	}
+	// 始めておいたストリームから読むと、パケットが流れること。
+	var out bytes.Buffer
+	hooked := 0
+	packets, _, err := CaptureStream(bulk, nil, 5*time.Second, &out, func() { hooked++ })
+	if err != nil {
+		t.Fatalf("CaptureStream: %v", err)
+	}
+	if packets != 2 {
+		t.Fatalf("パケットは 2 個のはずが %d 個", packets)
+	}
+	if hooked != 1 {
+		t.Fatalf("フックは初回チャンクで 1 回だけのはずが %d 回", hooked)
+	}
+	// 統計は Stop のあとで読む。
+	bulk.Stop()
+	if got := bulk.Stats(); got.Errors != 0 || got.Dropped != 0 || got.LastError != nil {
+		t.Fatalf("統計は 0 のはずが %+v", got)
 	}
 }

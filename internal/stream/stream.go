@@ -370,9 +370,13 @@ type TrialResult struct {
 
 // TrySeeds は候補のシードを順に試す。各候補について Unlock（解除ラウンド）→
 // tune（選局・ロック。nil なら省略し、解除→フィルタ経路の順になる）→
-// FilterPathStart（フィルタ経路）→ trial の間だけバルク IN を読んで
-// パケット数を数え → Stop（0x07）する。初回 BULK のあとに 0x06 を送る
-// （ベンダーの順序）。
+// バルク受信の開始（URB を投げておく）→ FilterPathStart（フィルタ経路）→
+// trial の間だけバルク IN を読んでパケット数を数え → 受信の停止 →
+// Stop（0x07）する。初回 BULK のあとに 0x06 を送る（ベンダーの順序）。
+// 受信をフィルタ経路の前に始めるのは、機器がフィルタのリセット（0x09）の
+// ときに URB が待っているとストリームを流し始めるらしいためで、
+// フィルタ経路のあとで受信を始める順序では TS が 0 パケットだった。
+// 0 パケットの試行では、受信の統計（URB の失敗・破棄の数）もログに出す。
 // ベンダーの順序（解除→選局→フィルタ経路）に合わせるための tune フックで、
 // record の試行では選局を挟む（cmd/rechz2w/main.go の runRecordCalc 参照）。
 // DES 復号はしない（計算シードに対する DES 鍵の導出関数がどのコードにも無いため、
@@ -397,7 +401,15 @@ func TrySeeds(s *Starter, src StreamSource, ep uint8, seeds []Seed, trial time.D
 				continue
 			}
 		}
+		// バルク受信をフィルタ経路の前に始めておく（URB を投げておく）。
+		bulk, err := src.StartStream(ep, 8, 4096, 8)
+		if err != nil {
+			fmt.Fprintf(log, "候補 %s: ストリームの開始に失敗: %v\n", sd.Name, err)
+			results = append(results, TrialResult{Row: sd.Name, Packets: 0, Err: err})
+			continue
+		}
 		if err := s.FilterPathStart(); err != nil {
+			bulk.Stop()
 			fmt.Fprintf(log, "候補 %s: フィルタ経路に失敗: %v\n", sd.Name, err)
 			results = append(results, TrialResult{Row: sd.Name, Packets: 0, Err: err})
 			continue
@@ -407,7 +419,8 @@ func TrySeeds(s *Starter, src StreamSource, ep uint8, seeds []Seed, trial time.D
 				fmt.Fprintf(log, "候補 %s: 要求 0x06 に失敗: %v\n", sd.Name, err)
 			}
 		}
-		packets, _, err := CaptureWithHook(src, ep, nil, trial, io.Discard, onFirst)
+		packets, _, err := CaptureStream(bulk, nil, trial, io.Discard, onFirst)
+		bulk.Stop()
 		_ = s.Stop()
 		if err != nil {
 			fmt.Fprintf(log, "候補 %s: 受信に失敗: %v\n", sd.Name, err)
@@ -415,6 +428,9 @@ func TrySeeds(s *Starter, src StreamSource, ep uint8, seeds []Seed, trial time.D
 			continue
 		}
 		fmt.Fprintf(log, "候補 %s: 試行で %d パケット\n", sd.Name, packets)
+		if packets == 0 {
+			fmt.Fprintf(log, "候補 %s: %s\n", sd.Name, bulk.Stats())
+		}
 		results = append(results, TrialResult{Row: sd.Name, Packets: packets})
 		if packets > 0 {
 			return &seeds[i], results
@@ -485,12 +501,36 @@ func (a *Aligner) Feed(data []byte) [][]byte {
 	return packets
 }
 
+// StreamStats は、バルク受信の統計（URB の失敗・破棄の数）。
+// 0 パケットのときの診断用で、「機器が送ってこない」のか
+// 「URB が失敗している」のかを区別する。
+// Stop のあとで読むこと（受信のゴルーチンが終わってからでないと、
+// 数えが書き込み中になる）。
+type StreamStats struct {
+	// Errors は失敗で終わった URB の数。
+	Errors int
+	// LastError は最後に失敗した URB の状態。失敗が無ければ nil。
+	LastError error
+	// Dropped は Chunks がいっぱいで捨てたチャンクの数。
+	Dropped int
+}
+
+// String は、0 パケットのときの診断用に統計を 1 行で表す。
+func (s StreamStats) String() string {
+	if s.LastError != nil {
+		return fmt.Sprintf("バルク受信の統計：URB の失敗 %d 回（最後の失敗：%v）、破棄 %d 回", s.Errors, s.LastError, s.Dropped)
+	}
+	return fmt.Sprintf("バルク受信の統計：URB の失敗 %d 回、破棄 %d 回", s.Errors, s.Dropped)
+}
+
 // ChunkStream は、バルク IN のチャンクを流す受信。
 type ChunkStream interface {
 	// Chunks に、届いた順にデータが流れる。Stop のあとで閉じられる。
 	Chunks() <-chan []byte
 	// Stop は受信を止める。
 	Stop()
+	// Stats は受信の統計を返す。Stop のあとで読むこと。
+	Stats() StreamStats
 }
 
 // usbfsStream は usbfs.Stream を ChunkStream に合わせる。
@@ -500,6 +540,12 @@ type usbfsStream struct {
 
 func (u *usbfsStream) Chunks() <-chan []byte { return u.s.Chunks }
 func (u *usbfsStream) Stop()                 { u.s.Stop() }
+
+// Stats は usbfs.Stream の数え（Errors・LastError・Dropped）を返す。
+// Stop のあとで読むこと（Stop が受信のゴルーチンの終了を待つため）。
+func (u *usbfsStream) Stats() StreamStats {
+	return StreamStats{Errors: u.s.Errors, LastError: u.s.LastError, Dropped: u.s.Dropped}
+}
 
 // StreamSource は、バルク IN の受信を始める先。
 type StreamSource interface {
@@ -529,15 +575,17 @@ func Capture(src StreamSource, ep byte, cipher *StreamCipher, duration time.Dura
 	return CaptureWithHook(src, ep, cipher, duration, w, nil)
 }
 
-// CaptureWithHook は Capture と同じだが、初回のチャンクが届いたときに
-// onFirstChunk を呼ぶ。ベンダーの順序（初回 BULK のあとに要求 0x06）を
-// 再現するために使う。onFirstChunk が nil なら呼ばない。
-func CaptureWithHook(src StreamSource, ep byte, cipher *StreamCipher, duration time.Duration, w io.Writer, onFirstChunk func()) (packets int, bytesRead int64, err error) {
-	stream, err := src.StartStream(ep, 8, 4096, 8)
-	if err != nil {
-		return 0, 0, fmt.Errorf("ストリームの開始: %w", err)
-	}
-	defer stream.Stop()
+// CaptureStream は、すでに開始したストリームから duration の間読み、TS を w に書く。
+// ストリームの開始・停止は呼び出し側が行う。record では、フィルタ経路の
+// 前にストリームを始めておく（URB を投げておく）。機器は、フィルタの
+// リセット（0x09）のときに URB が待っているとストリームを流し始めるらしく、
+// フィルタ経路のあとで受信を始める順序では TS が 0 パケットだった。
+// 受信の窓（duration）は、フィルタ経路のあとから数える（ストリームの開始からではない）。
+// 初回のチャンクが届いたときに onFirstChunk を呼ぶ（ベンダーの順序：
+// 初回 BULK のあとに要求 0x06）。onFirstChunk が nil なら呼ばない。
+// DES の復号は cipher が nil でなければ行う。
+// 返り値は、書いたパケットの数と、読み出したバイト数。
+func CaptureStream(stream ChunkStream, cipher *StreamCipher, duration time.Duration, w io.Writer, onFirstChunk func()) (packets int, bytesRead int64, err error) {
 	aligner := &Aligner{}
 	deadline := time.Now().Add(duration)
 	decrypted := make([]byte, PacketSize)
@@ -570,4 +618,16 @@ func CaptureWithHook(src StreamSource, ep byte, cipher *StreamCipher, duration t
 		}
 	}
 	return packets, bytesRead, nil
+}
+
+// CaptureWithHook は CaptureStream と同じだが、ストリームを自分で開始して
+// 終わったら止める。初回のチャンクが届いたときに onFirstChunk を呼ぶ。
+// onFirstChunk が nil なら呼ばない。
+func CaptureWithHook(src StreamSource, ep byte, cipher *StreamCipher, duration time.Duration, w io.Writer, onFirstChunk func()) (packets int, bytesRead int64, err error) {
+	stream, err := src.StartStream(ep, 8, 4096, 8)
+	if err != nil {
+		return 0, 0, fmt.Errorf("ストリームの開始: %w", err)
+	}
+	defer stream.Stop()
+	return CaptureStream(stream, cipher, duration, w, onFirstChunk)
 }

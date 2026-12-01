@@ -390,6 +390,18 @@ func runRecord(args []string) error {
 	if _, err := tuneAndLock(fe, &ff, 30*time.Second); err != nil {
 		return err
 	}
+	// バルク受信をフィルタ経路の前に始めておく（URB を投げておく）。
+	// 機器は、フィルタのリセット（0x09）のときに URB が待っていると
+	// ストリームを流し始めるらしい。フィルタ経路のあとで受信を始める
+	// 順序では、ロックは取れても TS が 0 パケットだった。
+	// 途中で失敗しても URB を止める（defer）。受信のあとで明示的に止めた
+	// あとは、defer の Stop は何もしない。
+	src := stream.DeviceStreamSource{Dev: b.Device()}
+	bulk, err := src.StartStream(b.Tuner().BulkEndpoint(), 8, 4096, 8)
+	if err != nil {
+		return fmt.Errorf("ストリームの開始: %w", err)
+	}
+	defer bulk.Stop()
 	// フィルタ経路（選局・ロックのあと）。
 	if err := starter.FilterPathStart(); err != nil {
 		return err
@@ -417,12 +429,17 @@ func runRecord(args []string) error {
 			fmt.Fprintf(os.Stderr, "要求 0x06 に失敗: %v\n", err)
 		}
 	}
-	packets, n, err := stream.CaptureWithHook(stream.DeviceStreamSource{Dev: b.Device()}, b.Tuner().BulkEndpoint(), cipher, time.Duration(*durationSec)*time.Second, f, onFirst)
+	// 受信の窓（--duration）は、フィルタ経路のあとから数える。
+	// URB はフィルタ経路の前に投げてある。
+	packets, n, err := stream.CaptureStream(bulk, cipher, time.Duration(*durationSec)*time.Second, f, onFirst)
+	bulk.Stop()
 	if err != nil {
 		return err
 	}
+	stats := bulk.Stats()
 	fmt.Printf("受信：%d パケット、%d バイト → %s\n", packets, n, *out)
 	if packets == 0 {
+		fmt.Fprintln(os.Stderr, stats)
 		fmt.Fprintln(os.Stderr, "パケットが 0 個だった。シード（--seed b/c）やレジスタ 0x05（--reg05 80/20）を変えて試すか、NOTES.md の未解決点を見ること。")
 	}
 	return nil
@@ -485,12 +502,21 @@ func runRecordCalc(b *board.Board, info *board.CustomerInfo, fe *frontend.Fronte
 	}
 	fmt.Fprintf(os.Stderr, "候補 %s でパケットが流れた。この候補で本番の録画をする（DES 復号なし）。\n", winner.Name)
 	// 本番もベンダーの順序（解除→選局→フィルタ経路）で始める。
+	// バルク受信はフィルタ経路の前に始めておく（URB を投げておく）。
+	// 機器は、フィルタのリセット（0x09）のときに URB が待っていると
+	// ストリームを流し始めるらしい。
 	if err := starter.Unlock(*winner); err != nil {
 		return err
 	}
 	if _, err := tuneAndLock(fe, ff, 30*time.Second); err != nil {
 		return err
 	}
+	src := stream.DeviceStreamSource{Dev: b.Device()}
+	bulk, err := src.StartStream(b.Tuner().BulkEndpoint(), 8, 4096, 8)
+	if err != nil {
+		return fmt.Errorf("ストリームの開始: %w", err)
+	}
+	defer bulk.Stop()
 	if err := starter.FilterPathStart(); err != nil {
 		return err
 	}
@@ -506,12 +532,17 @@ func runRecordCalc(b *board.Board, info *board.CustomerInfo, fe *frontend.Fronte
 			fmt.Fprintf(os.Stderr, "要求 0x06 に失敗: %v\n", err)
 		}
 	}
-	packets, n, err := stream.CaptureWithHook(stream.DeviceStreamSource{Dev: b.Device()}, b.Tuner().BulkEndpoint(), nil, time.Duration(durationSec)*time.Second, f, onFirst)
+	// 受信の窓（--duration）は、フィルタ経路のあとから数える。
+	// URB はフィルタ経路の前に投げてある。
+	packets, n, err := stream.CaptureStream(bulk, nil, time.Duration(durationSec)*time.Second, f, onFirst)
+	bulk.Stop()
 	if err != nil {
 		return err
 	}
+	stats := bulk.Stats()
 	fmt.Printf("受信：%d パケット、%d バイト → %s（候補 %s、DES なし）\n", packets, n, out, winner.Name)
 	if packets == 0 {
+		fmt.Fprintln(os.Stderr, stats)
 		fmt.Fprintln(os.Stderr, "本番の録画ではパケットが 0 個だった。NOTES.md の未解決点を見ること。")
 	}
 	return nil
