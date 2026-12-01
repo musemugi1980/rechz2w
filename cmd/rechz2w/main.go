@@ -369,18 +369,21 @@ func runRecord(args []string) error {
 	if err != nil {
 		return err
 	}
-	// カードの電源投入（ATR）。ベンダーはいつもカードの初期化（ATR・IFS 要求・
-	// カード情報）を解除ラウンドより前に行う。record はこれまでカードのリセット
-	// と版確認だけしかしておらず、T=1 のセッションが始まっていなかった。
+	// カードの電源投入（ATR）とセッションの確立（IFS 要求・カード情報）。
+	// ベンダーはいつもカードの初期化（ATR・IFS 要求・カード情報）を
+	// 解除ラウンドより前に行う。record はこれまでカードのリセットと版確認
+	// だけしかしておらず、T=1 のセッションが始まっていなかった。
 	// ASIE5606 のストリーム変換は、カードのセッションが始まってからでないと
-	// TS を出さない可能性がある。
+	// TS を出さない可能性がある。ATR だけでは 2026-12-01 の実機で 0 パケット
+	// だったので、IFS 要求とカード情報まで行う。
 	// 選んだチューナーのカードだけ電源を入れる（録画する TS はその系統のもの）。
 	// もう一方のカードはリセットだけのまま。両方のカードの電源投入が要るか
 	// どうかは、選んだ系統だけでパケットが流れるかどうかを見て決める。
-	// なお PowerOn は ATR までで、IFS 要求・カード情報の問い合わせはしない
-	// （card サブコマンドがそれをする）。それでもパケットが流れなければ、
-	// IFS 要求も record に入れるのが次の候補。
-	// --no-card-init なら電源投入をせず、以前の挙動（リセットと版確認だけ）にする。
+	// --no-card-init なら電源投入・IFS・カード情報をすべてせず、以前の挙動
+	// （リセットと版確認だけ）にする。
+	// なおここで c.Close() は呼ばない。カードのセッションは録画中も開いた
+	// ままにしておく（ベンダーも視聴中は開いたまま。終わりの Close は
+	// defer b.Close() のベンダー手順にまかせる）。
 	if !*noCardInit {
 		c := card.New(b.Bridge(), b.Tuner().CardAddr(), b.Tuner().ResetMask())
 		c.Log = os.Stderr
@@ -389,6 +392,16 @@ func runRecord(args []string) error {
 			return fmt.Errorf("カードの電源投入: %w", err)
 		}
 		fmt.Printf("ATR: % x\n", atr)
+		resp, err := c.IFSRequest()
+		if err != nil {
+			return fmt.Errorf("IFS 要求: %w", err)
+		}
+		fmt.Printf("IFS 応答: % x\n", resp)
+		info, err := c.CardInfo()
+		if err != nil {
+			return fmt.Errorf("カード情報の問い合わせ: %w", err)
+		}
+		fmt.Printf("カード情報の応答: % x\n", info)
 	}
 	starter := stream.NewStarter(b.Bridge(), b.Tuner().CardAddr())
 	starter.Channel = uint8(b.Tuner().Channel())
