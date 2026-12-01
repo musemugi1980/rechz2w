@@ -13,7 +13,7 @@ recgvmvp（GV-MVP/VZ・HZ 用の録画コマンド）の HZ2W 相当を目指し
 |---|---|---|---|---|
 | I-O DATA GV-MVP/HZ2W | `1738:5211`（cold）→ `04bb:0526`（warm） | 地デジ（2 チューナー） | 本体のスロット（カードは 1 枚、チューナー 0 側のみ） | 下の「実機確認の結果」 |
 
-## 関連プロジェクト
+## 参考にしたプロジェクト
 
 - recgvmvp（VZ・HZ 用の録画コマンド）: [waya0125/recgvmvp](https://github.com/waya0125/recgvmvp)
 - recfriio（DES・MULTI2 の実装の出典）: [waya0125/recfriio](https://github.com/waya0125/recfriio)
@@ -202,5 +202,4 @@ go test ./...
   （ファームウェアの送り分け）、`internal/stream`（coax シードと DES 鍵の組）。
 
 手順と値の一次資料は、maimainoue/px4_drv の `docs/devices/hz2w.md` と、
-I-O DATA の BDA ドライバーの静的解析（`~/workspace/hz2w-bda-analysis/UNLOCK_ANALYSIS.md`）
-です。各ファイルのコメントに出典を書いてあります。
+I-O DATA の BDA ドライバーの静的解析です。各ファイルのコメントに出典を書いてあります。
