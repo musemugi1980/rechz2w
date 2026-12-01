@@ -91,7 +91,7 @@ rechz2w tune --channel N | --freq-mhz F [--skip-demod-init] [--lock-timeout SEC]
 ### record（実験的機能）
 
 ```
-rechz2w record --channel N | --freq-mhz F --out FILE [--seed a|b|c|calc] [--input2 HEX] [--tgt39 HEX|auto] [--trial-sec SEC] [--duration SEC] [--reg05 HEX] [--no-des] [--skip-demod-init] [--no-card-init]
+rechz2w record --channel N | --freq-mhz F --out FILE [--seed a|b|c|calc] [--input2 HEX] [--tgt39 HEX|auto] [--trial-sec SEC] [--duration SEC] [--reg05 HEX] [--no-des] [--skip-demod-init] [--no-card-init] [--bulk-ep 81|82]
 ```
 
 - `--seed a`（既定）：coax のシード＋DES 鍵（確信度：中）。
@@ -114,6 +114,7 @@ rechz2w record --channel N | --freq-mhz F --out FILE [--seed a|b|c|calc] [--inpu
 - `--reg05` はレジスタ 0x05 に書く値（16 進数、既定 `a0`。`80`・`20` も選べる）。
 - `--no-des` は DES の復号をしない（生のまま出す）。
 - `--no-card-init` はカードの初期化（電源投入・ATR・IFS 要求・カード情報）をしない（以前の挙動。カードの初期化が失敗するときの回避用）。
+- `--bulk-ep` は TS を受けるバルク IN エンドポイント（16 進数、81・82 のみ。既定はチューナーの BulkEndpoint()＝0x81 + チューナー番号）。
 - `--duration` は受信する秒数（既定 10）。
 - パケットが 0 個のときは、シードやレジスタ 0x05 を変えて試すこと。
   それでも流れない場合は、NOTES.md の未解決点を見ること。
@@ -145,9 +146,16 @@ ATR だけの電源投入は 2026-12-01 に実機で試したが 0 パケット�
 そのためバルク受信をフィルタ経路の前に始める順序に変えたが、それでも 0 パケットだった
 （URB の失敗 0 回・破棄 0 回で、機器が送ってこないことが分かった）。2026-12-01 にカードの
 電源投入（ATR）も入れたが、実機ではやはり 0 パケットだった（チューナー0、ロックは取れた）。
-そのため IFS 要求とカード情報まで入れた。カードのセッション全体ありでの実機確認はまだない。
+そのため IFS 要求とカード情報まで入れた。カードのセッション全体ありでも
+2026-12-01 の実機では 0 パケットだった（チューナー0、ロックは取れた）。
 パケットが 0 個のときは、バルク受信の統計（URB の失敗・破棄の数）を出す。
 失敗が 0 回なら、URB の失敗ではなく機器が送ってこないことが分かる。
+バルク IN エンドポイントは既定でチューナーの BulkEndpoint()（0x81 + チューナー番号）
+だが、チューナー 0 → 0x81 は未検証の仮定である。ベンダーのキャプチャで確かめられて
+いるのはチューナー 1 の TS が 0x82 に流れることだけ。`--bulk-ep 82` で上書きでき、
+チューナー 0 の録画を 0x82 で聞く試験ができる（`--seed calc` の試行も同じ
+エンドポイントを使う）。使うエンドポイントは実行時に
+「バルク IN エンドポイント: 0x82」のように表示する。
 10B 書き込みは、直前の 4B 読み値と固定定数 K = b3 17 5a c6 0d e2 49 f8 から
 計算する（mtvManager.exe FUN_00510920 の規則。TEN_BYTE_WRITE_ANALYSIS.md §3）。
 選局（`frontend.Tune`）でも同じ交換を、電源 on の前に行う。

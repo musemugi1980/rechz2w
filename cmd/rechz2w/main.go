@@ -34,7 +34,7 @@ const usage = `rechz2w — GV-MVP/HZ2W の地上波の録画を試す開発用�
 使い方:
   rechz2w probe   [--firmware FILE] [--tuner 0|1] [--warm] [--device PATH]
   rechz2w tune    --channel N | --freq-mhz F [--firmware FILE] [--tuner 0|1] [--warm] [--device PATH] [--skip-demod-init] [--lock-timeout SEC]
-  rechz2w record  --channel N | --freq-mhz F --out FILE [--firmware FILE] [--tuner 0|1] [--warm] [--device PATH] [--seed a|b|c|calc] [--duration SEC] [--reg05 HEX] [--no-des] [--skip-demod-init] [--no-card-init]
+  rechz2w record  --channel N | --freq-mhz F --out FILE [--firmware FILE] [--tuner 0|1] [--warm] [--device PATH] [--seed a|b|c|calc] [--duration SEC] [--reg05 HEX] [--no-des] [--skip-demod-init] [--no-card-init] [--bulk-ep 81|82]
   rechz2w card    [--firmware FILE] [--tuner 0|1] [--warm] [--device PATH]
   rechz2w seed    [--input2 HEX] [--tgt39 HEX|auto] [--row all|table1:1|table1:63|table2:1|table2:63] [--firmware FILE] [--tuner 0|1] [--warm] [--device PATH]
 
@@ -327,6 +327,7 @@ func runRecord(args []string) error {
 	noDES := fs.Bool("no-des", false, "DES の復号をしない（生のまま出す）")
 	skipDemodInit := fs.Bool("skip-demod-init", false, "復調器初期化表を送らない（HZ2W への適用は未検証のため）")
 	noCardInit := fs.Bool("no-card-init", false, "カードの電源投入（ATR）をしない（以前の挙動。カードの電源投入が失敗するときの回避用）")
+	bulkEpHex := fs.String("bulk-ep", "", "TS を受けるバルク IN エンドポイント（16 進数、81・82 のみ。既定はチューナーの BulkEndpoint()）")
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -347,6 +348,20 @@ func runRecord(args []string) error {
 	var reg05Val uint64
 	if _, err := fmt.Sscanf(*reg05, "%x", &reg05Val); err != nil || reg05Val > 0xff {
 		return fmt.Errorf("--reg05 は 16 進数の 1 バイト（%q）", *reg05)
+	}
+	// --bulk-ep は 81 か 82（16 進数）だけを受け付ける。0x の接頭辞はあってもなくてもよい。
+	// 既定（空文字）はチューナーの BulkEndpoint()（0x81 + チューナー番号）。
+	var bulkEpOverride uint8
+	if *bulkEpHex != "" {
+		s := strings.TrimPrefix(strings.TrimPrefix(*bulkEpHex, "0x"), "0X")
+		b, err := parseHexFlag(s, 1, "--bulk-ep")
+		if err != nil {
+			return err
+		}
+		if b[0] != 0x81 && b[0] != 0x82 {
+			return fmt.Errorf("--bulk-ep は 81 か 82（16 進数）であること（%q）", *bulkEpHex)
+		}
+		bulkEpOverride = b[0]
 	}
 	var calcInput2 [16]byte
 	if calc {
@@ -411,8 +426,17 @@ func runRecord(args []string) error {
 	// 解除ラウンドは両チューナー分行う（ベンダーの順序。1 系統目 0x4a、2 系統目 0x4c）。
 	starter.CardAddrs = []byte{board.Tuner(0).CardAddr(), board.Tuner(1).CardAddr()}
 	fmt.Fprintln(os.Stderr, "注意：ストリーム開始は実機未検証の実験的機能。TS が流れないことがある。")
+	// TS を受けるバルク IN エンドポイント。既定はチューナーの
+	// BulkEndpoint()（0x81 + チューナー番号）だが、チューナー 0 → 0x81 は
+	// 未検証の仮定（ベンダーのキャプチャで確かめられているのは
+	// チューナー 1 → 0x82 だけ）なので、--bulk-ep で上書きできる。
+	bulkEp := b.Tuner().BulkEndpoint()
+	if bulkEpOverride != 0 {
+		bulkEp = bulkEpOverride
+	}
+	fmt.Fprintf(os.Stderr, "バルク IN エンドポイント: 0x%02x\n", bulkEp)
 	if calc {
-		return runRecordCalc(b, info, fe, &ff, starter, calcInput2, *tgt39Hex, *trialSec, *durationSec, *out)
+		return runRecordCalc(b, info, fe, &ff, starter, calcInput2, *tgt39Hex, *trialSec, *durationSec, *out, bulkEp)
 	}
 	seed, err := stream.LookupSeed(*seedName)
 	if err != nil {
@@ -433,7 +457,7 @@ func runRecord(args []string) error {
 	// 途中で失敗しても URB を止める（defer）。受信のあとで明示的に止めた
 	// あとは、defer の Stop は何もしない。
 	src := stream.DeviceStreamSource{Dev: b.Device()}
-	bulk, err := src.StartStream(b.Tuner().BulkEndpoint(), 8, 4096, 8)
+	bulk, err := src.StartStream(bulkEp, 8, 4096, 8)
 	if err != nil {
 		return fmt.Errorf("ストリームの開始: %w", err)
 	}
@@ -487,7 +511,7 @@ func runRecord(args []string) error {
 // 計算シードに対する DES 鍵の導出関数（DTV_5606B2_KeyTransfer1/2）は
 // どのコードにも無く、導出できないため、試行も本番も DES 復号なし
 // （生パケットのまま）で録画する。
-func runRecordCalc(b *board.Board, info *board.CustomerInfo, fe *frontend.Frontend, ff *freqFlags, starter *stream.Starter, input2 [16]byte, tgt39Flag string, trialSec, durationSec int, out string) error {
+func runRecordCalc(b *board.Board, info *board.CustomerInfo, fe *frontend.Frontend, ff *freqFlags, starter *stream.Starter, input2 [16]byte, tgt39Flag string, trialSec, durationSec int, out string, bulkEp uint8) error {
 	var tgt39 [8]byte
 	if tgt39Flag == "" || tgt39Flag == "auto" {
 		t, err := tgt39FromInfo(info)
@@ -524,7 +548,7 @@ func runRecordCalc(b *board.Board, info *board.CustomerInfo, fe *frontend.Fronte
 		_, err := tuneAndLock(fe, ff, 30*time.Second)
 		return err
 	}
-	winner, results := stream.TrySeeds(starter, stream.DeviceStreamSource{Dev: b.Device()}, b.Tuner().BulkEndpoint(), trialSeeds, time.Duration(trialSec)*time.Second, os.Stderr, tune)
+	winner, results := stream.TrySeeds(starter, stream.DeviceStreamSource{Dev: b.Device()}, bulkEp, trialSeeds, time.Duration(trialSec)*time.Second, os.Stderr, tune)
 	if winner == nil {
 		fmt.Fprintln(os.Stderr, "どの候補でもパケットが流れなかった。候補ごとの結果：")
 		for _, r := range results {
@@ -548,7 +572,7 @@ func runRecordCalc(b *board.Board, info *board.CustomerInfo, fe *frontend.Fronte
 		return err
 	}
 	src := stream.DeviceStreamSource{Dev: b.Device()}
-	bulk, err := src.StartStream(b.Tuner().BulkEndpoint(), 8, 4096, 8)
+	bulk, err := src.StartStream(bulkEp, 8, 4096, 8)
 	if err != nil {
 		return fmt.Errorf("ストリームの開始: %w", err)
 	}
