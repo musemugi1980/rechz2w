@@ -549,7 +549,10 @@ func runRecord(args []string) error {
 	defer f.Close()
 	// ECM の抽出器。TS をファイルに書くと同時に、ECM の PID を見つけて
 	// 最新の ECM を持つ。CW 交換の元になる。
+	// Log を stderr につなぐ（つながないと、PAT→PMT→ECM の進み具合や
+	// ECM の却下が見えず、CW 交換が走らない原因が分からない）。
 	ext := ecm.New()
+	ext.Log = os.Stderr
 	outWriter := &ecmFeedWriter{w: f, ext: ext}
 	// ロック待ち（フィルタ経路のあと）。待ちのあいだに届いたチャンクは
 	// DrainWhile でためておく。ベンダーでは初回 BULK 51B がロック待ちの
@@ -681,7 +684,10 @@ func runRecordCalc(b *board.Board, info *board.CustomerInfo, fe *frontend.Fronte
 	defer f.Close()
 	// ECM の抽出器。TS をファイルに書くと同時に、ECM の PID を見つけて
 	// 最新の ECM を持つ。CW 交換の元になる。
+	// Log を stderr につなぐ（つながないと、PAT→PMT→ECM の進み具合や
+	// ECM の却下が見えず、CW 交換が走らない原因が分からない）。
 	ext := ecm.New()
+	ext.Log = os.Stderr
 	outWriter := &ecmFeedWriter{w: f, ext: ext}
 	// ロック待ち（フィルタ経路のあと）。待ちのあいだに届いたチャンクは
 	// DrainWhile でためておく（ベンダーでは初回 BULK 51B がロック待ちの

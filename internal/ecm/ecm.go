@@ -17,8 +17,10 @@
 // PAT（PID 0x0000）→ PMT → CA 記述子（タグ 0x09）→ ECM PID の順にたどり、
 // ECM セクション（table_id 0x82）を集めて、8 バイトの見出しと
 // 4 バイトの CRC を除いたペイロード（30B）を、最新のものとして保持する。
-// ペイロードは `00 1e 01`（プロトコル番号・放送事業者識別子・ワーク鍵識別子）
-// で始まることを確かめる。生の TS バイト列（録画中のチャンクでも、
+// ペイロードは先頭がプロトコル番号 0x00 であることを確かめる。
+// 放送事業者識別子とワーク鍵識別子は放送事業者・鍵ごとに変わるため、
+// 固定値では見ない（mAgicTV キャプチャの `00 1e 01` はその放送事業者の値）。
+// 生の TS バイト列（録画中のチャンクでも、
 // 録画済みのファイルでも）を Feed に渡すと、最新の ECM が Latest で読める。
 // Latest は mutex で守った共有の場所で、録画中の CW 交換のゴルーチンから
 // 安全に読める。
@@ -38,9 +40,16 @@ const PacketSize = 188
 // tableECM は ECM セクションの table_id。
 const tableECM = 0x82
 
-// ecmPrefix は ECM ペイロードの先頭 3 バイト
-// （プロトコル番号 0x00・放送事業者識別子 0x1e・ワーク鍵識別子 0x01）。
-var ecmPrefix = []byte{0x00, 0x1e, 0x01}
+// ecmProtocol は ECM ペイロードの先頭 1 バイト（プロトコル番号 0x00）。
+// 2 バイト目の放送事業者識別子は放送事業者ごとに変わり（ARIB STD-B25
+// §3.2.3.2「放送事業者グループを識別する符号」）、3 バイト目の
+// ワーク鍵識別子も鍵によって変わりうるため、ここでは見ない。
+// mAgicTV キャプチャの ECM は `00 1e 01` で始まっていたが、
+// それを固定値として要求すると、別の放送事業者の ECM を
+// すべて捨ててしまう（2026-12-01 の ch27 で実際に起き、
+// CW 交換が一度も走らなかった）。カードが ECM の正しさを
+// SW で判定するため、抽出器はプロトコル番号だけを見る。
+const ecmProtocol = 0x00
 
 // crc32MPEG は MPEG-2 の CRC32（多項式 0x04C11DB7、初期値 0xFFFFFFFF、
 // 最終 XOR なし）。セクション全体（CRC を含む）にかけると 0 になる。
@@ -373,8 +382,10 @@ func (e *Extractor) parseECM(pid uint16, sec []byte) {
 	}
 	// 8 バイトの見出しを除き、末尾 4 バイトの CRC を除いたものがペイロード。
 	payload := append([]byte(nil), sec[8:len(sec)-4]...)
-	if !bytes.HasPrefix(payload, ecmPrefix) {
-		fmt.Fprintf(e.Log, "ECM: PID %#04x のペイロードの先頭が 00 1e 01 ではない（% x）。送らない。\n", pid, payload[:min(3, len(payload))])
+	// プロトコル番号だけを見る。放送事業者識別子とワーク鍵識別子は
+	// 放送事業者・鍵ごとに変わるため、固定値で弾いてはいけない。
+	if len(payload) < 1 || payload[0] != ecmProtocol {
+		fmt.Fprintf(e.Log, "ECM: PID %#04x のペイロードの先頭（プロトコル番号）が 00 ではない（% x）。送らない。\n", pid, payload[:min(3, len(payload))])
 		return
 	}
 	if e.haveLatest && bytes.Equal(payload, e.latest) {

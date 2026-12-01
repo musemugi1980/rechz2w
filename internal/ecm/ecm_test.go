@@ -251,6 +251,28 @@ func TestExtractorBadPrefix(t *testing.T) {
 	}
 }
 
+func TestExtractorOtherBroadcaster(t *testing.T) {
+	// 放送事業者識別子（2 バイト目）とワーク鍵識別子（3 バイト目）は
+	// 放送事業者・鍵ごとに変わる（ARIB STD-B25 §3.2.3.2）。
+	// mAgicTV キャプチャの `00 1e 01` と違う ECM も受け取ること。
+	// 2026-12-01 の ch27 で、00 1e 01 固定の検査が ECM を
+	// すべて捨てて CW 交換が一度も走らなかった。
+	ext := New()
+	ext.Feed(sectionPacket(0x0000, 0, buildPAT(0x0100)))
+	ext.Feed(sectionPacket(0x0100, 0, buildPMT(0x0900)))
+	other := append([]byte(nil), testECMPayload...)
+	other[1] = 0x2a // 放送事業者識別子が 0x1e ではない。
+	other[2] = 0x02 // ワーク鍵識別子が 0x01 ではない。
+	ext.Feed(sectionPacket(0x0900, 0, buildECMSection(other)))
+	ecm, ok := ext.Latest()
+	if !ok {
+		t.Fatalf("放送事業者識別子が違う ECM が受け取れていない")
+	}
+	if !bytes.Equal(ecm, other) {
+		t.Fatalf("ECM は % x のはずが % x", other, ecm)
+	}
+}
+
 func TestExtractorLatestCopy(t *testing.T) {
 	ext := New()
 	ext.Feed(sectionPacket(0x0000, 0, buildPAT(0x0100)))
