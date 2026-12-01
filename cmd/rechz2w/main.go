@@ -41,7 +41,7 @@ const usage = `rechz2w — GV-MVP/HZ2W の地上波の録画を試す開発用�
 コマンド:
   probe   ファームウェア送信→基板の起動→基板情報→カード検出・ATR を表示する。
   tune    選局→ロック待ち→C/N を表示する。
-  record  初期化→カード電源投入→解除→選局・ロック→フィルタ経路→指定秒数受信→TS ファイルへ書き出す。
+  record  初期化→カード電源投入→解除→選局→フィルタ経路→ロック待ち→指定秒数受信→TS ファイルへ書き出す。
           ストリーム開始は実機未検証の実験的機能。
   card    カード情報の問い合わせと ATR を表示する。
   seed    解除シードをホスト側で計算して表示する（デバイスは --tgt39 auto のときだけ使う）。
@@ -222,16 +222,21 @@ func initFrontend(b *board.Board, skipDemodInit bool) (*frontend.Frontend, error
 	return f, nil
 }
 
-// tuneAndLock は、選局とロック待ちと C/N の表示をする。
-func tuneAndLock(f *frontend.Frontend, ff *freqFlags, lockTimeout time.Duration) (float64, error) {
+// tuneOnly は、選局だけをする（ロック待ちはしない）。
+// ベンダーの順序では、選局のあとにフィルタ経路をやってからロックを待つため、
+// record では tuneOnly と waitLockAndCNR を分けて呼ぶ。
+// tune サブコマンドは tuneAndLock を使う（挙動は変わらない）。
+func tuneOnly(f *frontend.Frontend, ff *freqFlags) error {
 	hz, err := ff.freqHz()
 	if err != nil {
-		return 0, err
+		return err
 	}
 	fmt.Fprintf(os.Stderr, "%d Hz に選局する…\n", hz)
-	if err := f.Tune(hz); err != nil {
-		return 0, err
-	}
+	return f.Tune(hz)
+}
+
+// waitLockAndCNR は、ロック待ちと C/N の表示をする。
+func waitLockAndCNR(f *frontend.Frontend, lockTimeout time.Duration) (float64, error) {
 	r80, rb0, err := f.WaitLock(lockTimeout)
 	if err != nil {
 		return 0, err
@@ -243,6 +248,14 @@ func tuneAndLock(f *frontend.Frontend, ff *freqFlags, lockTimeout time.Duration)
 	}
 	fmt.Fprintf(os.Stderr, "C/N: %.2f dB（生値 %d）。\n", db, raw)
 	return db, nil
+}
+
+// tuneAndLock は、選局とロック待ちと C/N の表示をする。
+func tuneAndLock(f *frontend.Frontend, ff *freqFlags, lockTimeout time.Duration) (float64, error) {
+	if err := tuneOnly(f, ff); err != nil {
+		return 0, err
+	}
+	return waitLockAndCNR(f, lockTimeout)
 }
 
 // tuneFrontend は、復調器の初期化と選局とロック待ちをする。
@@ -377,9 +390,14 @@ func runRecord(args []string) error {
 	}
 	defer b.Close()
 	// ベンダーの順序（mAgicTV キャプチャ）：カードの電源投入（122s ごろ）→
-	// 復調器の初期化（125s より前）→解除ラウンド（125s）→選局・ロック（174s）→
-	// フィルタ経路（174.939s）。
-	// 以前の選局→解除の順では、ロックは取れても TS が 0 パケットだった。
+	// 復調器の初期化（125s より前）→解除ラウンド（125s）→選局（174s）→
+	// フィルタ経路（174.939s）→初回 BULK（175.097s）→ロック待ち
+	// （175.097–177.976s）→本格的な流れ（177.976s）。
+	// ロックが取れる前にフィルタ経路をやるのがベンダーの順序で、
+	// 選局・ロックのあとにフィルタ経路をやる順序では、ロックは取れても
+	// TS が 0 パケットだった（フィルタ表の読み出しが復調器のロック状態に
+	// 依存する可能性があるため）。
+	// 以前の選局→解除の順でも、ロックは取れても TS が 0 パケットだった。
 	fe, err := initFrontend(b, *skipDemodInit)
 	if err != nil {
 		return err
@@ -446,8 +464,8 @@ func runRecord(args []string) error {
 	if err := starter.Unlock(seed); err != nil {
 		return err
 	}
-	// 選局・ロック待ち。
-	if _, err := tuneAndLock(fe, &ff, 30*time.Second); err != nil {
+	// 選局だけをする。ロック待ちはフィルタ経路のあと（ベンダーの順序）。
+	if err := tuneOnly(fe, &ff); err != nil {
 		return err
 	}
 	// バルク受信をフィルタ経路の前に始めておく（URB を投げておく）。
@@ -462,7 +480,7 @@ func runRecord(args []string) error {
 		return fmt.Errorf("ストリームの開始: %w", err)
 	}
 	defer bulk.Stop()
-	// フィルタ経路（選局・ロックのあと）。
+	// フィルタ経路（選局のあと、ロック待ちの前）。
 	if err := starter.FilterPathStart(); err != nil {
 		return err
 	}
@@ -489,9 +507,21 @@ func runRecord(args []string) error {
 			fmt.Fprintf(os.Stderr, "要求 0x06 に失敗: %v\n", err)
 		}
 	}
-	// 受信の窓（--duration）は、フィルタ経路のあとから数える。
-	// URB はフィルタ経路の前に投げてある。
-	packets, n, err := stream.CaptureStream(bulk, cipher, time.Duration(*durationSec)*time.Second, f, onFirst)
+	// ロック待ち（フィルタ経路のあと）。待ちのあいだに届いたチャンクは
+	// DrainWhile でためておく。ベンダーでは初回 BULK 51B がロック待ちの
+	// あいだに届く。受信のチャンネルは 8 個しかためられず、読む人が
+	// いなければあふれた分は捨てられるため、ロック待ちのあいだも読む人を
+	// 置いておく。ためたチャンクは、受信の窓の最初に流す（捨てない）。
+	pre, err := stream.DrainWhile(bulk, func() error {
+		_, err := waitLockAndCNR(fe, 30*time.Second)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	// 受信の窓（--duration）は、ロック待ちのあとから数える。
+	// ロック待ちのあいだに届いたチャンク（pre）は、窓の最初に流す。
+	packets, n, err := stream.CaptureStreamBuffered(bulk, pre, cipher, time.Duration(*durationSec)*time.Second, f, onFirst)
 	bulk.Stop()
 	if err != nil {
 		return err
@@ -542,13 +572,17 @@ func runRecordCalc(b *board.Board, info *board.CustomerInfo, fe *frontend.Fronte
 		})
 	}
 	fmt.Fprintln(os.Stderr, "計算シードの 4 候補を順に試す（table2:1、table1:1、table2:63、table1:63）。DES 復号なしでパケットの数だけ数える。")
-	// 試行もベンダーの順序（解除→選局→フィルタ経路）で行う。
-	// 解除のあと・フィルタ経路の前に選局を挟む。
+	// 試行もベンダーの順序（解除→選局→フィルタ経路→ロック待ち）で行う。
+	// 解除のあと・フィルタ経路の前に選局を、フィルタ経路のあとに
+	// ロック待ちを挟む。
 	tune := func() error {
-		_, err := tuneAndLock(fe, ff, 30*time.Second)
+		return tuneOnly(fe, ff)
+	}
+	waitLock := func() error {
+		_, err := waitLockAndCNR(fe, 30*time.Second)
 		return err
 	}
-	winner, results := stream.TrySeeds(starter, stream.DeviceStreamSource{Dev: b.Device()}, bulkEp, trialSeeds, time.Duration(trialSec)*time.Second, os.Stderr, tune)
+	winner, results := stream.TrySeeds(starter, stream.DeviceStreamSource{Dev: b.Device()}, bulkEp, trialSeeds, time.Duration(trialSec)*time.Second, os.Stderr, tune, waitLock)
 	if winner == nil {
 		fmt.Fprintln(os.Stderr, "どの候補でもパケットが流れなかった。候補ごとの結果：")
 		for _, r := range results {
@@ -561,14 +595,15 @@ func runRecordCalc(b *board.Board, info *board.CustomerInfo, fe *frontend.Fronte
 		return nil
 	}
 	fmt.Fprintf(os.Stderr, "候補 %s でパケットが流れた。この候補で本番の録画をする（DES 復号なし）。\n", winner.Name)
-	// 本番もベンダーの順序（解除→選局→フィルタ経路）で始める。
+	// 本番もベンダーの順序（解除→選局→フィルタ経路→ロック待ち）で始める。
 	// バルク受信はフィルタ経路の前に始めておく（URB を投げておく）。
 	// 機器は、フィルタのリセット（0x09）のときに URB が待っていると
 	// ストリームを流し始めるらしい。
 	if err := starter.Unlock(*winner); err != nil {
 		return err
 	}
-	if _, err := tuneAndLock(fe, ff, 30*time.Second); err != nil {
+	// 選局だけをする。ロック待ちはフィルタ経路のあと（ベンダーの順序）。
+	if err := tuneOnly(fe, ff); err != nil {
 		return err
 	}
 	src := stream.DeviceStreamSource{Dev: b.Device()}
@@ -577,6 +612,7 @@ func runRecordCalc(b *board.Board, info *board.CustomerInfo, fe *frontend.Fronte
 		return fmt.Errorf("ストリームの開始: %w", err)
 	}
 	defer bulk.Stop()
+	// フィルタ経路（選局のあと、ロック待ちの前）。
 	if err := starter.FilterPathStart(); err != nil {
 		return err
 	}
@@ -592,9 +628,19 @@ func runRecordCalc(b *board.Board, info *board.CustomerInfo, fe *frontend.Fronte
 			fmt.Fprintf(os.Stderr, "要求 0x06 に失敗: %v\n", err)
 		}
 	}
-	// 受信の窓（--duration）は、フィルタ経路のあとから数える。
-	// URB はフィルタ経路の前に投げてある。
-	packets, n, err := stream.CaptureStream(bulk, nil, time.Duration(durationSec)*time.Second, f, onFirst)
+	// ロック待ち（フィルタ経路のあと）。待ちのあいだに届いたチャンクは
+	// DrainWhile でためておく（ベンダーでは初回 BULK 51B がロック待ちの
+	// あいだに届く）。
+	pre, err := stream.DrainWhile(bulk, func() error {
+		_, err := waitLockAndCNR(fe, 30*time.Second)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	// 受信の窓（--duration）は、ロック待ちのあとから数える。
+	// ロック待ちのあいだに届いたチャンク（pre）は、窓の最初に流す。
+	packets, n, err := stream.CaptureStreamBuffered(bulk, pre, nil, time.Duration(durationSec)*time.Second, f, onFirst)
 	bulk.Stop()
 	if err != nil {
 		return err

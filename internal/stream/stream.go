@@ -22,6 +22,7 @@ package stream
 import (
 	"fmt"
 	"io"
+	"sync"
 	"time"
 
 	"rechz2w/internal/asv5211"
@@ -223,7 +224,7 @@ func (s *Starter) tunerProbe(addr byte) error {
 // 設定呼び出しが無い：キャプチャ全体で 0x4c へのガード付き書き込みは
 // シード 16 回（126.074–126.099s）だけで、設定バッチは一度も無い。
 // ベンダーの順序では、この解除ラウンドは選局より前に行う（125s、選局は 174s）。
-// record は Unlock を選局の前に、フィルタ経路を選局・ロックのあとに呼ぶ
+// record は Unlock を選局の前に、フィルタ経路を選局のあと・ロック待ちの前に呼ぶ
 // （Start はその両方をまとめたもの）。
 func (s *Starter) Unlock(seed Seed) error {
 	addrs := s.CardAddrs
@@ -254,7 +255,7 @@ func (s *Starter) Unlock(seed Seed) error {
 	return nil
 }
 
-// FilterPathStart はベンダーのフィルタ経路でのストリーム開始手順（選局・ロックのあと）。
+// FilterPathStart はベンダーのフィルタ経路でのストリーム開始手順（選局のあと、ロック待ちの前）。
 // 0x06 はここでは送らない。初回 BULK の後に ConfirmStart で送る。
 //
 // 手順（MTV_START_CAPTURE_ANALYSIS.md §6・§7.2(b)）：
@@ -298,11 +299,13 @@ func (s *Starter) FilterPathStart() error {
 
 // Start はストリーム開始の手順を実行する。実機未検証の実験的機能である。
 // Unlock（解除ラウンド）→ FilterPathStart（フィルタ経路）の順。
-// ベンダーの順序では、解除ラウンドは選局より前に行うため、
-// record では Start を使わず、Unlock・選局・FilterPathStart を
-// 別々に呼ぶ（cmd/rechz2w/main.go の runRecord 参照）。
-// TrySeeds は Start を使うが、選局フック（tune 引数）で
-// 解除とフィルタ経路のあいだに選局を挟む。
+// ベンダーの順序では、解除ラウンドは選局より前に行い、フィルタ経路は
+// 選局のあと・ロック待ちの前に行うため、record では Start を使わず、
+// Unlock・選局・FilterPathStart・ロック待ちを別々に呼ぶ
+// （cmd/rechz2w/main.go の runRecord 参照）。
+// TrySeeds も Start を使わず、選局フック（tune 引数）で解除とフィルタ経路の
+// あいだに選局を、ロック待ちフック（waitLock 引数）でフィルタ経路のあとに
+// ロック待ちを挟む。
 //
 // 要求 0x06 は Start では送らない。初回 BULK のあとに ConfirmStart で送る。
 // CaptureWithHook のフックから呼ぶこと。
@@ -369,21 +372,23 @@ type TrialResult struct {
 }
 
 // TrySeeds は候補のシードを順に試す。各候補について Unlock（解除ラウンド）→
-// tune（選局・ロック。nil なら省略し、解除→フィルタ経路の順になる）→
-// バルク受信の開始（URB を投げておく）→ FilterPathStart（フィルタ経路）→
+// tune（選局だけ。nil なら省略）→バルク受信の開始（URB を投げておく）→
+// FilterPathStart（フィルタ経路）→ waitLock（ロック待ち。nil なら省略。
+// 待ちのあいだに届いたチャンクは DrainWhile でためておく）→
 // trial の間だけバルク IN を読んでパケット数を数え → 受信の停止 →
 // Stop（0x07）する。初回 BULK のあとに 0x06 を送る（ベンダーの順序）。
 // 受信をフィルタ経路の前に始めるのは、機器がフィルタのリセット（0x09）の
 // ときに URB が待っているとストリームを流し始めるらしいためで、
 // フィルタ経路のあとで受信を始める順序では TS が 0 パケットだった。
 // 0 パケットの試行では、受信の統計（URB の失敗・破棄の数）もログに出す。
-// ベンダーの順序（解除→選局→フィルタ経路）に合わせるための tune フックで、
-// record の試行では選局を挟む（cmd/rechz2w/main.go の runRecordCalc 参照）。
+// ベンダーの順序（解除→選局→フィルタ経路→ロック待ち）に合わせるための
+// tune・waitLock フックで、record の試行では選局とロック待ちを挟む
+// （cmd/rechz2w/main.go の runRecordCalc 参照）。
 // DES 復号はしない（計算シードに対する DES 鍵の導出関数がどのコードにも無いため、
 // 生パケットの数だけを数える）。
 // パケットが流れた候補があれば、それを返して試行を終える。
 // どの候補でも流れなければ winner は nil で、候補ごとの結果を返す。
-func TrySeeds(s *Starter, src StreamSource, ep uint8, seeds []Seed, trial time.Duration, log io.Writer, tune func() error) (winner *Seed, results []TrialResult) {
+func TrySeeds(s *Starter, src StreamSource, ep uint8, seeds []Seed, trial time.Duration, log io.Writer, tune func() error, waitLock func() error) (winner *Seed, results []TrialResult) {
 	if log == nil {
 		log = io.Discard
 	}
@@ -414,12 +419,27 @@ func TrySeeds(s *Starter, src StreamSource, ep uint8, seeds []Seed, trial time.D
 			results = append(results, TrialResult{Row: sd.Name, Packets: 0, Err: err})
 			continue
 		}
+		// ロック待ち（フィルタ経路のあと）。ベンダーの順序では初回 BULK
+		// 51B がロック待ちのあいだに届く。待ちのあいだに届いたチャンクは
+		// DrainWhile でためておき、試行の受信の最初に流す（捨てない）。
+		var pre [][]byte
+		if waitLock != nil {
+			var err error
+			pre, err = DrainWhile(bulk, waitLock)
+			if err != nil {
+				bulk.Stop()
+				_ = s.Stop()
+				fmt.Fprintf(log, "候補 %s: ロック待ちに失敗: %v\n", sd.Name, err)
+				results = append(results, TrialResult{Row: sd.Name, Packets: 0, Err: err})
+				continue
+			}
+		}
 		onFirst := func() {
 			if err := s.ConfirmStart(); err != nil {
 				fmt.Fprintf(log, "候補 %s: 要求 0x06 に失敗: %v\n", sd.Name, err)
 			}
 		}
-		packets, _, err := CaptureStream(bulk, nil, trial, io.Discard, onFirst)
+		packets, _, err := CaptureStreamBuffered(bulk, pre, nil, trial, io.Discard, onFirst)
 		bulk.Stop()
 		_ = s.Stop()
 		if err != nil {
@@ -575,43 +595,123 @@ func Capture(src StreamSource, ep byte, cipher *StreamCipher, duration time.Dura
 	return CaptureWithHook(src, ep, cipher, duration, w, nil)
 }
 
+// DrainWhile は、fn が動いているあいだ stream.Chunks() を読み続けて
+// チャンクをため、fn が終わったときにためたチャンクと fn のエラーを返す。
+// ロック待ちのあいだに届いたチャンク（ベンダーでは初回 BULK 51B が
+// ロック待ちのあいだに届く）を拾うためのもの。受信のチャンネルは
+// 8 個しかためられず、読む人がいなければあふれた分は捨てられる
+// （usbfs.Stream.run の Chunks への送りは非ブロッキングで、いっぱいなら
+// Dropped を数えるだけ）。そのためロック待ちのあいだも読む人を置いておく。
+// ためたチャンクは、呼び出し側があとで CaptureStreamBuffered に渡して
+// 先に流す（捨てない）。
+// fn が終わったあと、すでにチャンネルに並んでいる分も拾ってから返す。
+// ストリームが fn のあいだに閉じたら、ためた分だけを返して終わる。
+// fn がエラーを返しても、ためたチャンクは返す（呼び出し側が捨てる）。
+func DrainWhile(stream ChunkStream, fn func() error) ([][]byte, error) {
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	var mu sync.Mutex
+	var chunks [][]byte
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case chunk, ok := <-stream.Chunks():
+				if !ok {
+					return
+				}
+				mu.Lock()
+				chunks = append(chunks, chunk)
+				mu.Unlock()
+			case <-stop:
+				// 止められたあと、すでに並んでいる分だけを拾う。
+				for {
+					select {
+					case chunk, ok := <-stream.Chunks():
+						if !ok {
+							return
+						}
+						mu.Lock()
+						chunks = append(chunks, chunk)
+						mu.Unlock()
+					default:
+						return
+					}
+				}
+			}
+		}
+	}()
+	err := fn()
+	close(stop)
+	<-done
+	mu.Lock()
+	defer mu.Unlock()
+	return chunks, err
+}
+
 // CaptureStream は、すでに開始したストリームから duration の間読み、TS を w に書く。
 // ストリームの開始・停止は呼び出し側が行う。record では、フィルタ経路の
 // 前にストリームを始めておく（URB を投げておく）。機器は、フィルタの
 // リセット（0x09）のときに URB が待っているとストリームを流し始めるらしく、
 // フィルタ経路のあとで受信を始める順序では TS が 0 パケットだった。
-// 受信の窓（duration）は、フィルタ経路のあとから数える（ストリームの開始からではない）。
+// 受信の窓（duration）は、ロック待ちのあとから数える（ストリームの開始からではない）。
 // 初回のチャンクが届いたときに onFirstChunk を呼ぶ（ベンダーの順序：
 // 初回 BULK のあとに要求 0x06）。onFirstChunk が nil なら呼ばない。
 // DES の復号は cipher が nil でなければ行う。
 // 返り値は、書いたパケットの数と、読み出したバイト数。
 func CaptureStream(stream ChunkStream, cipher *StreamCipher, duration time.Duration, w io.Writer, onFirstChunk func()) (packets int, bytesRead int64, err error) {
+	return CaptureStreamBuffered(stream, nil, cipher, duration, w, onFirstChunk)
+}
+
+// CaptureStreamBuffered は CaptureStream と同じだが、pre のチャンクを先に
+// 流してから、duration のあいだストリームから読む。pre は、ロック待ちの
+// あいだに DrainWhile でためたチャンク（ベンダーでは初回 BULK 51B が
+// ロック待ちのあいだに届く）。pre のチャンクも TS として数え、
+// onFirstChunk は pre の先頭でも呼ぶ（初回 BULK のあとに要求 0x06）。
+// 受信の窓（duration）は、pre を流し終わってから数える。
+// pre が空なら CaptureStream と同じ。
+// 0x06 を送るタイミングは、ベンダーでは初回 BULK の直後（ロック待ちの
+// あいだ）だが、ここでは pre を流すとき（ロック待ちのあと）になる。
+// 0x06 は状態読みで、ベンダーの本格的な流れは 0x06 ではなく復調器の
+// ロックで始まる（0x06 の 2.9 秒あと）ため、この遅れは問題にならないはず。
+func CaptureStreamBuffered(stream ChunkStream, pre [][]byte, cipher *StreamCipher, duration time.Duration, w io.Writer, onFirstChunk func()) (packets int, bytesRead int64, err error) {
 	aligner := &Aligner{}
-	deadline := time.Now().Add(duration)
 	decrypted := make([]byte, PacketSize)
 	first := true
+	process := func(chunk []byte) error {
+		if first {
+			first = false
+			if onFirstChunk != nil {
+				onFirstChunk()
+			}
+		}
+		bytesRead += int64(len(chunk))
+		for _, p := range aligner.Feed(chunk) {
+			if cipher != nil {
+				cipher.DecryptPacket(decrypted, p)
+				p = decrypted
+			}
+			if _, err := w.Write(p); err != nil {
+				return err
+			}
+			packets++
+		}
+		return nil
+	}
+	for _, chunk := range pre {
+		if err := process(chunk); err != nil {
+			return packets, bytesRead, err
+		}
+	}
+	deadline := time.Now().Add(duration)
 	for time.Now().Before(deadline) {
 		select {
 		case chunk, ok := <-stream.Chunks():
 			if !ok {
 				return packets, bytesRead, nil
 			}
-			if first {
-				first = false
-				if onFirstChunk != nil {
-					onFirstChunk()
-				}
-			}
-			bytesRead += int64(len(chunk))
-			for _, p := range aligner.Feed(chunk) {
-				if cipher != nil {
-					cipher.DecryptPacket(decrypted, p)
-					p = decrypted
-				}
-				if _, err := w.Write(p); err != nil {
-					return packets, bytesRead, err
-				}
-				packets++
+			if err := process(chunk); err != nil {
+				return packets, bytesRead, err
 			}
 		case <-time.After(time.Until(deadline)):
 			return packets, bytesRead, nil

@@ -470,12 +470,34 @@ func packetOf(fill byte) []byte {
 	return p
 }
 
-// recordingTune は TrySeeds の選局フックの試験用。呼ばれるたびに、
+// recordingTune は TrySeeds の選局フック（選局だけ）の試験用。呼ばれるたびに、
 // その時点のガード付き書き込み数と 0x04 の読み出し数を記録する。
-// 解除のあと・フィルタ経路の前に呼ばれていれば、
+// 選局は解除のあと・フィルタ経路の前に呼ばれていれば、
 // ガード付きは 54 回×試行回数、0x04 は試行回数-1 回になっているはず
 // （1 試行の Unlock はガード付き 54 回、フィルタ経路は 0x04 を 1 回）。
 func recordingTune(mock *usbfs.Mock) (func() error, *[][2]int) {
+	checks := new([][2]int)
+	return func() error {
+		g, f := 0, 0
+		for _, c := range mock.Calls {
+			if c.Request == asv5211.ReqGuardedWrite {
+				g++
+			}
+			if c.Request == asv5211.ReqFilterRead {
+				f++
+			}
+		}
+		*checks = append(*checks, [2]int{g, f})
+		return nil
+	}, checks
+}
+
+// recordingWaitLock は TrySeeds のロック待ちフックの試験用。呼ばれるたびに、
+// その時点のガード付き書き込み数と 0x04 の読み出し数を記録する。
+// ロック待ちはフィルタ経路のあとに呼ばれていれば、
+// ガード付きは 54 回×試行回数、0x04 は試行回数になっているはず
+// （1 試行の Unlock はガード付き 54 回、フィルタ経路は 0x04 を 1 回）。
+func recordingWaitLock(mock *usbfs.Mock) (func() error, *[][2]int) {
 	checks := new([][2]int)
 	return func() error {
 		g, f := 0, 0
@@ -533,7 +555,8 @@ func TestTrySeeds(t *testing.T) {
 	}
 	var log bytes.Buffer
 	tune, tuneChecks := recordingTune(mock)
-	winner, results := TrySeeds(starter, src, 0x81, seeds, 5*time.Second, &log, tune)
+	waitLock, waitLockChecks := recordingWaitLock(mock)
+	winner, results := TrySeeds(starter, src, 0x81, seeds, 5*time.Second, &log, tune, waitLock)
 	if winner == nil {
 		t.Fatalf("2 個目の候補でパケットが流れたはず")
 	}
@@ -552,6 +575,17 @@ func TestTrySeeds(t *testing.T) {
 	for i, want := range [][2]int{{54, 0}, {108, 1}} {
 		if (*tuneChecks)[i] != want {
 			t.Fatalf("試行 %d の選局はガード付き %d 回・0x04 %d 回のときのはずが %v", i, want[0], want[1], (*tuneChecks)[i])
+		}
+	}
+	// ロック待ちフックは試行ごとに 1 回、フィルタ経路のあとに
+	// 呼ばれていること（1 回目：ガード付き 54 回・0x04 1 回、
+	// 2 回目：ガード付き 108 回・0x04 2 回）。
+	if len(*waitLockChecks) != 2 {
+		t.Fatalf("ロック待ちは 2 回のはずが %d 回", len(*waitLockChecks))
+	}
+	for i, want := range [][2]int{{54, 1}, {108, 2}} {
+		if (*waitLockChecks)[i] != want {
+			t.Fatalf("試行 %d のロック待ちはガード付き %d 回・0x04 %d 回のときのはずが %v", i, want[0], want[1], (*waitLockChecks)[i])
 		}
 	}
 	// 受信の開始は試行ごとに 1 回、フィルタ経路の前に呼ばれていること
@@ -623,7 +657,8 @@ func TestTrySeedsAllZero(t *testing.T) {
 		{Name: "calc:table1:1", Seed: [16]byte{0x02}},
 	}
 	tune, tuneChecks := recordingTune(mock)
-	winner, results := TrySeeds(starter, src, 0x81, seeds, 5*time.Second, io.Discard, tune)
+	waitLock, waitLockChecks := recordingWaitLock(mock)
+	winner, results := TrySeeds(starter, src, 0x81, seeds, 5*time.Second, io.Discard, tune, waitLock)
 	if winner != nil {
 		t.Fatalf("どの候補でも流れないはずが、勝者が %s", winner.Name)
 	}
@@ -637,6 +672,15 @@ func TestTrySeedsAllZero(t *testing.T) {
 	for i, want := range [][2]int{{54, 0}, {108, 1}} {
 		if (*tuneChecks)[i] != want {
 			t.Fatalf("試行 %d の選局はガード付き %d 回・0x04 %d 回のときのはずが %v", i, want[0], want[1], (*tuneChecks)[i])
+		}
+	}
+	// ロック待ちフックは試行ごとに 1 回、フィルタ経路のあとに呼ばれていること。
+	if len(*waitLockChecks) != 2 {
+		t.Fatalf("ロック待ちは 2 回のはずが %d 回", len(*waitLockChecks))
+	}
+	for i, want := range [][2]int{{54, 1}, {108, 2}} {
+		if (*waitLockChecks)[i] != want {
+			t.Fatalf("試行 %d のロック待ちはガード付き %d 回・0x04 %d 回のときのはずが %v", i, want[0], want[1], (*waitLockChecks)[i])
 		}
 	}
 	for _, r := range results {
@@ -747,7 +791,7 @@ func TestTrySeedsStats(t *testing.T) {
 		{Name: "calc:table1:1", Seed: [16]byte{0x02}},
 	}
 	var log bytes.Buffer
-	winner, results := TrySeeds(starter, src, 0x81, seeds, 5*time.Second, &log, nil)
+	winner, results := TrySeeds(starter, src, 0x81, seeds, 5*time.Second, &log, nil, nil)
 	if winner != nil {
 		t.Fatalf("どの候補でも流れないはずが、勝者が %s", winner.Name)
 	}
@@ -969,8 +1013,11 @@ func equalPairs(a, b [][2]byte) bool {
 
 // TestRecordOrder は、record の順序がベンダー（mAgicTV キャプチャ）と
 // 同じであることを確かめる：復調器の初期化 → 解除ラウンド →
-// 選局・ロック待ち → フィルタ経路。以前の選局→解除の順では、
-// ロックは取れても TS が 0 パケットだった。
+// 選局 → フィルタ経路 → ロック待ち。ベンダーではフィルタ経路を
+// ロックが取れる前にやる（選局 174s → フィルタ経路 174.939s →
+// 初回 BULK 175.097s → ロック待ち 175.097–177.976s）。
+// 選局・ロックのあとにフィルタ経路をやる順序では、ロックは取れても
+// TS が 0 パケットだった。
 func TestRecordOrder(t *testing.T) {
 	nonce := make([]byte, 16)
 	for i := range nonce {
@@ -1025,11 +1072,11 @@ func TestRecordOrder(t *testing.T) {
 	if err := f.Tune(557142857); err != nil {
 		t.Fatalf("Tune: %v", err)
 	}
-	if _, _, err := f.WaitLock(5 * time.Second); err != nil {
-		t.Fatalf("WaitLock: %v", err)
-	}
 	if err := s.FilterPathStart(); err != nil {
 		t.Fatalf("FilterPathStart: %v", err)
+	}
+	if _, _, err := f.WaitLock(5 * time.Second); err != nil {
+		t.Fatalf("WaitLock: %v", err)
 	}
 	calls := mock.Calls
 	writes, wpos := i2cWrites(t, calls)
@@ -1088,11 +1135,11 @@ func TestRecordOrder(t *testing.T) {
 			iFilter = i
 		}
 	}
-	// 初期化 → 解除（シード）→ 選局（10B・ステップ 1）→ ロック待ち →
-	// フィルタ経路（0x04）の順であること。
-	if !(iInitFirst < iSeedFirst && iSeedFirst < iGuardLast && iGuardLast < iTune10 && iTune10 < iTuneStep1 && iTuneStep1 < iLockPollLast && iLockPollLast < iFilter) {
-		t.Fatalf("record の順序が違う（初期化 %d、シード %d、解除末尾 %d、10B %d、ステップ 1 %d、ロック待ち %d、フィルタ %d）",
-			iInitFirst, iSeedFirst, iGuardLast, iTune10, iTuneStep1, iLockPollLast, iFilter)
+	// 初期化 → 解除（シード）→ 選局（10B・ステップ 1）→ フィルタ経路（0x04）→
+	// ロック待ちの順であること。
+	if !(iInitFirst < iSeedFirst && iSeedFirst < iGuardLast && iGuardLast < iTune10 && iTune10 < iTuneStep1 && iTuneStep1 < iFilter && iFilter < iLockPollLast) {
+		t.Fatalf("record の順序が違う（初期化 %d、シード %d、解除末尾 %d、10B %d、ステップ 1 %d、フィルタ %d、ロック待ち %d）",
+			iInitFirst, iSeedFirst, iGuardLast, iTune10, iTuneStep1, iFilter, iLockPollLast)
 	}
 }
 
@@ -1141,7 +1188,8 @@ func TestRecordOrderStreamFirst(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LookupSeed: %v", err)
 	}
-	// record の順序：初期化→解除→選局・ロック→受信の開始→フィルタ経路。
+	// record の順序：初期化→解除→選局→受信の開始→フィルタ経路→ロック待ち。
+	// ロック待ちのあいだに届いたチャンクは DrainWhile でためておく。
 	if err := f.Init(); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -1150,9 +1198,6 @@ func TestRecordOrderStreamFirst(t *testing.T) {
 	}
 	if err := f.Tune(557142857); err != nil {
 		t.Fatalf("Tune: %v", err)
-	}
-	if _, _, err := f.WaitLock(5 * time.Second); err != nil {
-		t.Fatalf("WaitLock: %v", err)
 	}
 	// バルク受信をフィルタ経路の前に始める。始めた時点の USB 呼び出し数を記録する。
 	startAt := len(mock.Calls)
@@ -1177,10 +1222,19 @@ func TestRecordOrderStreamFirst(t *testing.T) {
 	if iFilter < startAt {
 		t.Fatalf("フィルタ経路は受信の開始よりあとのはず（受信の開始 %d、フィルタ %d）", startAt, iFilter)
 	}
-	// 始めておいたストリームから読むと、パケットが流れること。
+	// ロック待ち（フィルタ経路のあと）。待ちのあいだに届いたチャンクは
+	// DrainWhile でためておく。ためたチャンクを先に流してから受信すると、
+	// パケットが流れること。
+	pre, err := DrainWhile(bulk, func() error {
+		_, _, err := f.WaitLock(5 * time.Second)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("WaitLock: %v", err)
+	}
 	var out bytes.Buffer
 	hooked := 0
-	packets, _, err := CaptureStream(bulk, nil, 5*time.Second, &out, func() { hooked++ })
+	packets, _, err := CaptureStreamBuffered(bulk, pre, nil, 5*time.Second, &out, func() { hooked++ })
 	if err != nil {
 		t.Fatalf("CaptureStream: %v", err)
 	}
@@ -1195,4 +1249,99 @@ func TestRecordOrderStreamFirst(t *testing.T) {
 	if got := bulk.Stats(); got.Errors != 0 || got.Dropped != 0 || got.LastError != nil {
 		t.Fatalf("統計は 0 のはずが %+v", got)
 	}
+}
+
+// TestDrainWhile は、fn が動いているあいだに届いたチャンクをためて返し、
+// あとで CaptureStreamBuffered に渡すと先に流れることを確かめる。
+// ベンダーでは初回 BULK 51B がロック待ちのあいだに届くため、
+// ロック待ちのあいだも読む人を置いておく必要がある。
+func TestDrainWhile(t *testing.T) {
+	// チャンクを、fn が動いているあいだに少しずつ流すストリーム。
+	ch := make(chan []byte, 4)
+	s := &fakeStream{ch: ch}
+	p1 := packetOf(0x11)
+	p2 := packetOf(0x22)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ch <- p1
+		time.Sleep(50 * time.Millisecond)
+		ch <- p2
+		close(ch)
+	}()
+	pre, err := DrainWhile(s, func() error {
+		// fn が動いているあいだにチャンクが届く。
+		time.Sleep(120 * time.Millisecond)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("DrainWhile: %v", err)
+	}
+	<-done
+	if len(pre) != 2 {
+		t.Fatalf("ためたチャンクは 2 個のはずが %d 個", len(pre))
+	}
+	if !bytes.Equal(pre[0], p1) || !bytes.Equal(pre[1], p2) {
+		t.Fatalf("ためたチャンクの中身が違う")
+	}
+	// ためたチャンクを先に流すと、パケットが 2 個出ること。
+	// ストリームは閉じているので、時間切れの受信の窓はすぐ終わる。
+	var out bytes.Buffer
+	hooked := 0
+	packets, _, err := CaptureStreamBuffered(s, pre, nil, 5*time.Second, &out, func() { hooked++ })
+	if err != nil {
+		t.Fatalf("CaptureStreamBuffered: %v", err)
+	}
+	if packets != 2 {
+		t.Fatalf("パケットは 2 個のはずが %d 個", packets)
+	}
+	if hooked != 1 {
+		t.Fatalf("フックは初回チャンクで 1 回だけのはずが %d 回", hooked)
+	}
+	// fn がエラーを返しても、ためたチャンクは返すこと。
+	ch2 := make(chan []byte, 1)
+	s2 := &fakeStream{ch: ch2}
+	ch2 <- p1
+	close(ch2)
+	pre2, err := DrainWhile(s2, func() error { return errors.New("ロックしない") })
+	if err == nil {
+		t.Fatalf("fn のエラーが返るはず")
+	}
+	if len(pre2) != 1 {
+		t.Fatalf("ためたチャンクは 1 個のはずが %d 個", len(pre2))
+	}
+	if !bytes.Equal(pre2[0], p1) {
+		t.Fatalf("ためたチャンクの中身が違う")
+	}
+}
+
+// TestCaptureStreamBuffered は、pre のチャンクとあとから届くチャンクの
+// 両方が流れること、フックは初回チャンクで 1 回だけ呼ばれることを確かめる。
+func TestCaptureStreamBuffered(t *testing.T) {
+	p1 := packetOf(0x11)
+	p2 := packetOf(0x22)
+	// あとから届くチャンク（p2）を入れて閉じたストリーム。
+	ch := make(chan []byte, 1)
+	ch <- p2
+	close(ch)
+	s := &fakeStream{ch: ch}
+	var out bytes.Buffer
+	hooked := 0
+	packets, n, err := CaptureStreamBuffered(s, [][]byte{p1}, nil, 5*time.Second, &out, func() { hooked++ })
+	if err != nil {
+		t.Fatalf("CaptureStreamBuffered: %v", err)
+	}
+	if packets != 2 {
+		t.Fatalf("パケットは 2 個のはずが %d 個", packets)
+	}
+	if n != int64(len(p1)+len(p2)) {
+		t.Fatalf("読み出しは %d バイトのはずが %d バイト", len(p1)+len(p2), n)
+	}
+	if hooked != 1 {
+		t.Fatalf("フックは初回チャンクで 1 回だけのはずが %d 回", hooked)
+	}
+	if !bytes.Equal(out.Bytes()[:PacketSize], p1) || !bytes.Equal(out.Bytes()[PacketSize:], p2) {
+		t.Fatalf("出力の順序が違う（pre が先のはず）")
+	}
+	// pre が空なら CaptureStream と同じ（TestCaptureStream で確認済み）。
 }
