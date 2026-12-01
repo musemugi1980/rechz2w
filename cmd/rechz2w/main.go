@@ -297,7 +297,7 @@ func startCWExchange(cardObj *card.Card, ext *ecm.Extractor) (*stream.CWExchange
 	exchanger.ExchangeNow()
 	ctx, cancel := context.WithCancel(context.Background())
 	go exchanger.Run(ctx)
-	fmt.Fprintln(os.Stderr, "CW 交換を始めた（ECM→CW、約 2 秒ごと）。")
+	fmt.Fprintln(os.Stderr, "CW 交換を始めた（ECM→CW、0.2 秒ごとに確認）。")
 	return exchanger, cancel
 }
 
@@ -654,7 +654,7 @@ func runRecord(args []string) error {
 			fmt.Fprintf(os.Stderr, "INT: システム鍵と CBC 初期値を取った（カード ID %012x）。\n", info.CardID)
 		}
 	}
-	// CW 交換（ECM→CW）を録画のあいだ約 2 秒ごとにくり返す。
+	// CW 交換（ECM→CW）は、録画のあいだ 0.2 秒ごとに ECM を確認し、変わったら交換する。
 	// 別のゴルーチンで動き、録画を止めない。失敗しても警告だけで続ける。
 	// 受信のあとで止める。
 	exchanger, stopCWExchange := startCWExchange(cardObj, ext)
@@ -831,7 +831,7 @@ func runRecordCalc(b *board.Board, info *board.CustomerInfo, fe *frontend.Fronte
 			fmt.Fprintf(os.Stderr, "INT: システム鍵と CBC 初期値を取った（カード ID %012x）。\n", info.CardID)
 		}
 	}
-	// CW 交換（ECM→CW）を録画のあいだ約 2 秒ごとにくり返す。
+	// CW 交換（ECM→CW）は、録画のあいだ 0.2 秒ごとに ECM を確認し、変わったら交換する。
 	// 別のゴルーチンで動き、録画を止めない。失敗しても警告だけで続ける。
 	// 受信のあとで止める。
 	exchanger, stopCWExchange := startCWExchange(cardObj, ext)

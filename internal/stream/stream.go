@@ -754,7 +754,7 @@ type ECMSource interface {
 	Latest() ([]byte, bool)
 }
 
-// CWExchanger は、録画中に ECM→CW の交換を約 2 秒ごとにくり返す。
+// CWExchanger は、録画中に ECM→CW の交換をくり返す。
 // ベンダー（mAgicTV）は約 2 秒ごとに ECM をカードに送っている
 // （CW_PATH_ANALYSIS.md §1.3）。
 // 交換は、録画の受信とは別のゴルーチンで動く。カードへの書き込みは
@@ -764,10 +764,18 @@ type ECMSource interface {
 // CW は、将来のホスト側 MULTI2 復号のために LatestCW で取れる。
 // チップが CW を中で使って TS を復号するのか、ホスト側で MULTI2 を
 // する必要があるのかは、実機の結果で決める（NOTES.md 参照）。
+// 確認の間隔は 200 ms と短い。放送局は新しい ECM を CW の切り替えより
+// 先に送るので、200 ms ごとに確認すれば切り替えの前に新しい CW が
+// 取れる。2 秒ごとの確認だとその先行を見逃し、切り替えのあと最大 2 秒
+// あいだ古い CW で復号してしまい、フレームが壊れる（2026-12-01 の
+// 試行で MPEG-2 の B フレームが 1 枚ほぼ丸ごと壊れた）。
+// 実際にカードと交換するのは ECM が変わったときだけなので、カードへの
+// 負荷は放送局の ECM 変更（約 2 秒ごと）と同じ。
 type CWExchanger struct {
 	Card   CWCard
 	Source ECMSource
-	// Interval は交換の間隔。既定は 2 秒。
+	// Interval は ECM の確認の間隔。既定は 200 ms。
+	// ECM が変わったときだけ実際にカードと交換する。
 	Interval time.Duration
 	// Log に書く先があれば、経過を書く。
 	Log io.Writer
@@ -780,7 +788,7 @@ type CWExchanger struct {
 
 // NewCWExchanger は CWExchanger を作る。
 func NewCWExchanger(card CWCard, source ECMSource) *CWExchanger {
-	return &CWExchanger{Card: card, Source: source, Interval: 2 * time.Second, Log: io.Discard}
+	return &CWExchanger{Card: card, Source: source, Interval: 200 * time.Millisecond, Log: io.Discard}
 }
 
 // LatestCW は、最後に受け取った CW（16B、奇数鍵が先）を返す。
@@ -805,24 +813,22 @@ func (x *CWExchanger) ExchangeNow() {
 }
 
 // Run は、ctx が止まるまで ECM→CW の交換をくり返す。
-// すぐに 1 回交換してから、Interval ごとにくり返す。
+// すぐに 1 回交換してから、Interval ごとに確認する。
 // ECM がまだ来ていない、または前回と変わっていないときは送らない。
-// 最初の CW が取れるまでは短い間隔（200 ms）で調べる。
-// ECM は録画の開始直後に現れるが、2 秒ごとのティックだけだと
-// 最初の CW まで最大 2 秒かかり、そのあいだのパケットが
-// スクランブルされたままになる。CW が取れたら通常の間隔にする。
+// Interval は 200 ms と短い。放送局は新しい ECM を CW の切り替えより
+// 先に送るので、短い間隔で確認すれば切り替えの前に新しい CW が取れ、
+// 古い CW で復号する期間がほぼ無くなる。2 秒ごとの確認だと切り替えの
+// あと最大 2 秒あいだ古い CW になり、フレームが壊れる。
 func (x *CWExchanger) Run(ctx context.Context) {
 	if x.Interval <= 0 {
-		x.Interval = 2 * time.Second
+		x.Interval = 200 * time.Millisecond
 	}
 	log := x.Log
 	if log == nil {
 		log = io.Discard
 	}
-	// すぐに 1 回、そのあと短い間隔で。最初の CW が取れたら通常の間隔に。
 	x.exchangeOnce(log)
-	interval := 200 * time.Millisecond
-	ticker := time.NewTicker(interval)
+	ticker := time.NewTicker(x.Interval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -830,10 +836,6 @@ func (x *CWExchanger) Run(ctx context.Context) {
 			return
 		case <-ticker.C:
 			x.exchangeOnce(log)
-			if _, ok := x.LatestCW(); ok && interval != x.Interval {
-				interval = x.Interval
-				ticker.Reset(interval)
-			}
 		}
 	}
 }

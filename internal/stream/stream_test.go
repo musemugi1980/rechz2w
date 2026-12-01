@@ -1561,10 +1561,8 @@ func TestCWExchangerECMChange(t *testing.T) {
 }
 
 func TestCWExchangerRunFastFirstCW(t *testing.T) {
-	// Run は、最初の CW が取れるまでは短い間隔で調べる。
-	// ECM が録画の開始直後に現れても、2 秒ごとのティックだけだと
-	// 最初の CW まで最大 2 秒かかる。短い間隔なら、ECM が現れて
-	// すぐ（2 秒の間隔よりずっと早く）交換する。
+	// Run は、ECM を短い間隔（既定 200 ms）で確認する。
+	// ECM が録画の開始直後に現れても、すぐ（1 秒以内に）交換する。
 	ecm := make([]byte, 30)
 	for i := range ecm {
 		ecm[i] = byte(i)
@@ -1572,7 +1570,6 @@ func TestCWExchangerRunFastFirstCW(t *testing.T) {
 	src := &fakeECMSource{} // 最初は ECM が無い。
 	card := &fakeCWCard{cw: [16]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18}}
 	x := NewCWExchanger(card, src)
-	x.Interval = 2 * time.Second
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -1582,7 +1579,7 @@ func TestCWExchangerRunFastFirstCW(t *testing.T) {
 	// 100 ms 後に ECM が現れる（録画の開始直後に PAT→PMT→ECM が
 	// 見つかるのと同じ）。
 	time.AfterFunc(100*time.Millisecond, func() { src.set(ecm) })
-	// 2 秒の間隔よりずっと早く（1 秒以内に）CW が取れること。
+	// 1 秒以内に CW が取れること。
 	deadline := time.Now().Add(1 * time.Second)
 	for {
 		if _, ok := x.LatestCW(); ok {
@@ -1599,6 +1596,51 @@ func TestCWExchangerRunFastFirstCW(t *testing.T) {
 	<-done
 	if got := card.callCount(); got != 1 {
 		t.Fatalf("最初の CW は 1 回の交換のはずが %d 回", got)
+	}
+}
+
+func TestCWExchangerSecondECMFast(t *testing.T) {
+	// 最初の CW のあとも、確認の間隔は短いまま。
+	// 2 秒に緩むと、新しい ECM を見逃して切り替えのあと最大 2 秒
+	// あいだ古い CW で復号してしまい、フレームが壊れる。
+	// 200 ms の間隔なら、ECM が変わって 500 ms 以内に交換する。
+	ecm1 := make([]byte, 30)
+	for i := range ecm1 {
+		ecm1[i] = byte(i)
+	}
+	ecm2 := make([]byte, 30)
+	for i := range ecm2 {
+		ecm2[i] = byte(0x80 + i)
+	}
+	src := &fakeECMSource{}
+	src.set(ecm1)
+	card := &fakeCWCard{cw: [16]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18}}
+	x := NewCWExchanger(card, src)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		x.Run(ctx)
+	}()
+	waitCWCalls(t, card, 1)
+	changed := time.Now()
+	src.set(ecm2)
+	deadline := changed.Add(500 * time.Millisecond)
+	for {
+		if card.callCount() >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			<-done
+			t.Fatalf("ECM が変わってから 500 ms たっても 2 回目の交換が無い")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if got := card.callCount(); got != 2 {
+		t.Fatalf("ECM が変われば交換は 2 回のはずが %d 回", got)
 	}
 }
 
