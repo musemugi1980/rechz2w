@@ -101,13 +101,17 @@ func TestTuneSteps(t *testing.T) {
 	}
 	writes := tuneWrites(t, mock.Calls)
 	// 選局の前後（キャプチャのチューンの手順）と 9 ステップ。
-	// チューナー直接 I2C の確認 [0xc0, 0x00]、電源 on、0x1e/0x1f=0xa8、
-	// 9 ステップ、0x1e=0x80・0x1f=0x08、ステップ 8・9 の繰り返し、電源 off。
+	// チューナー直接 I2C の確認 [0xc0, 0x00]、10B 書き込み [0xc0, 0x10, …]、
+	// 電源 on、0x1e/0x1f=0xa8、9 ステップ、0x1e=0x80・0x1f=0x08、
+	// ステップ 8・9 の繰り返し、電源 off。
 	// 復調器への書き込みは [0x30, reg, val]、
 	// チューナーへの書き込みは [0x30, 0xfe, 0xc0, reg, val]。
+	// モックのプローブ読みは 0 が 4 バイトなので、10B 書き込みの値は
+	// tenbyte.Payload([4]byte{}) = 5a c6 b3 17 e2 0d f8 49（参照実装と一致）。
 	n := FrequencyCode(557142857)
 	want := [][]byte{
 		{0xc0, 0x00},
+		{0xc0, 0x10, 0x5a, 0xc6, 0xb3, 0x17, 0xe2, 0x0d, 0xf8, 0x49},
 		{0x80, 0x05, 0x03, 0x00},
 		{0x30, 0x1e, 0xa8},
 		{0x30, 0x1f, 0xa8},
@@ -134,15 +138,51 @@ func TestTuneSteps(t *testing.T) {
 			t.Fatalf("書き込み %d は % x のはずが % x", i, w, writes[i])
 		}
 	}
-	// 10B 書き込みは送らない：0x0e の送りで [0xc0, 0x10, …] が無いこと。
-	for _, w := range writes {
-		if len(w) >= 2 && w[0] == 0xc0 && w[1] == 0x10 {
-			t.Fatalf("10B 書き込みが送られている: % x", w)
-		}
+	// 10B 書き込みは、プローブの直後（書き込み 1）・電源 on の前にあること。
+	// バイト列と順序は上の want の比較で確認済み。
+	if len(writes) < 3 || len(writes[1]) != 10 || writes[1][0] != 0xc0 || writes[1][1] != 0x10 {
+		t.Fatalf("10B 書き込みがプローブの直後にない: %x", writes)
 	}
 	// 773.142857 MHz（キャプチャのチューン）も選局できること。
 	if err := f.Tune(773142857); err != nil {
 		t.Fatalf("Tune(773142857): %v", err)
+	}
+}
+
+// TestTuneSendsTenByteWrite は、10B 書き込みのバイト列がプローブの読み値から
+// 計算されることと、順序（読み → 10B 書き込み → 電源 on）を確かめる。
+// プローブの読み値を観測ペア C (c7 7b 31 0d) にすると、書き込みは
+// 2d 14 ff cd 58 b0 e8 6d になる（キャプチャの実測値）。
+func TestTuneSendsTenByteWrite(t *testing.T) {
+	probe := []byte{0xc7, 0x7b, 0x31, 0x0d}
+	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+		out := make([]byte, len(c.Data))
+		if len(out) > 0 {
+			out[0] = 1
+		}
+		if c.Request == asv5211.ReqRawI2CRead {
+			copy(out[1:], probe)
+		}
+		return out, nil
+	}}
+	f := New(asv5211.New(mock), 0x30)
+	f.Sleep = func(time.Duration) {}
+	if err := f.Tune(557142857); err != nil {
+		t.Fatalf("Tune: %v", err)
+	}
+	writes := tuneWrites(t, mock.Calls)
+	if len(writes) < 3 {
+		t.Fatalf("I2C 書き込みが少なすぎる: %x", writes)
+	}
+	if !bytes.Equal(writes[0], []byte{0xc0, 0x00}) {
+		t.Fatalf("書き込み 0 はプローブ [0xc0, 0x00] のはずが % x", writes[0])
+	}
+	want10 := []byte{0xc0, 0x10, 0x2d, 0x14, 0xff, 0xcd, 0x58, 0xb0, 0xe8, 0x6d}
+	if !bytes.Equal(writes[1], want10) {
+		t.Fatalf("書き込み 1 は 10B 書き込み % x のはずが % x", want10, writes[1])
+	}
+	if !bytes.Equal(writes[2], []byte{0x80, 0x05, 0x03, 0x00}) {
+		t.Fatalf("書き込み 2 は電源 on のはずが % x", writes[2])
 	}
 }
 

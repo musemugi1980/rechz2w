@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"rechz2w/internal/asv5211"
+	"rechz2w/internal/tenbyte"
 )
 
 // 生 I2C の論理ターゲット。書き込みの先頭バイトを I2C の 8 ビットアドレスとして扱う。
@@ -200,7 +201,7 @@ func (f *Frontend) Init() error {
 // Tune は周波数 hz に選局する。9 ステップは、HZ2W で実機ロックを再現した手順と、
 // recgvmvp の sonylj.TuneISDBT の両方で同じものである。
 // 前後には、mAgicTV 起動時の USB キャプチャのチューン（MTV_START_CAPTURE_ANALYSIS.md §6.1）の
-// 手順を足してある：チューナー直接 I2C の確認、電源 on、0x1e/0x1f=0xa8、
+// 手順を足してある：チューナー直接 I2C の確認、10B 書き込み、電源 on、0x1e/0x1f=0xa8、
 // 9 ステップ、0x1e=0x80・0x1f=0x08、ステップ 8・9 の繰り返し、電源 off。
 // 復調器初期化表（26 行）は起動時に 1 回だけなので、ここでは再実行しない。
 // 周波数の上限は 774 MHz：キャプチャのチューンは 773.142857 MHz（ワード 0xc149）で、
@@ -210,26 +211,34 @@ func (f *Frontend) Tune(hz uint32) error {
 		return fmt.Errorf("周波数が範囲の外（%d Hz）", hz)
 	}
 	// 1. チューナー直接 I2C の確認：[0xc0, 0x00] を stop なしで書き、0x19 で 4B 読む。
-	//    そのあとの [0xc0, 0x10, …] 10B 書き込みは、値がセッションごとに異なり
-	//    生成規則が未確定のため送らない。読み値はログに残すだけ。
 	probe, err := f.bridge.RawI2CWriteRead(rawI2CTarget, []byte{tunerAddr, 0x00}, 4)
 	if err != nil {
 		return fmt.Errorf("チューナー直接 I2C の確認: %w", err)
 	}
-	fmt.Fprintf(f.Log, "チューナー直接 I2C の読み値：% x（10B 書き込みは送らない）\n", probe)
-	// 2. 電源 on（生 I2C [0x80, 0x05, 0x03, 0x00]）。
+	// 2. 10B 書き込み：読み値からペイロードを計算し、[0xc0, 0x10, w0..w7] を送る。
+	//    ベンダー (mtvManager.exe FUN_00510920) の生成規則による
+	//    （TEN_BYTE_WRITE_ANALYSIS.md §3）。0x0d fill×4 + 0x0e send
+	//    （I2CWrite の分割）で、ワイヤ形式はベンダーと同じ。
+	var r [4]byte
+	copy(r[:], probe)
+	payload := tenbyte.Payload(r)
+	fmt.Fprintf(f.Log, "チューナー直接 I2C の読み値：% x → 10B 書き込み：% x\n", probe, payload)
+	if err := f.bridge.I2CWrite(rawI2CTarget, append([]byte{tunerAddr, 0x10}, payload[:]...)); err != nil {
+		return fmt.Errorf("チューナー直接 I2C の 10B 書き込み: %w", err)
+	}
+	// 3. 電源 on（生 I2C [0x80, 0x05, 0x03, 0x00]）。
 	w := func(b ...byte) error { return f.bridge.I2CWrite(rawI2CTarget, b) }
 	if err := w(powerChip, 0x05, 0x03, 0x00); err != nil {
 		return fmt.Errorf("電源（0x80）: %w", err)
 	}
-	// 3. 復調器 0x1e=0xa8、0x1f=0xa8（初期化表の値を復帰させるものとみられる）。
+	// 4. 復調器 0x1e=0xa8、0x1f=0xa8（初期化表の値を復帰させるものとみられる）。
 	if err := f.demodWrite(reg1E, 0xa8); err != nil {
 		return fmt.Errorf("選局の書き込み（reg 0x1e）: %w", err)
 	}
 	if err := f.demodWrite(reg1F, 0xa8); err != nil {
 		return fmt.Errorf("選局の書き込み（reg 0x1f）: %w", err)
 	}
-	// 4. 9 ステップ。
+	// 5. 9 ステップ。
 	n := FrequencyCode(hz)
 	steps := []struct {
 		tuner    bool
@@ -256,21 +265,21 @@ func (f *Frontend) Tune(hz uint32) error {
 			return fmt.Errorf("選局の書き込み（reg 0x%02x）: %w", s.reg, err)
 		}
 	}
-	// 5. 復調器 0x1e=0x80、0x1f=0x08。
+	// 6. 復調器 0x1e=0x80、0x1f=0x08。
 	if err := f.demodWrite(reg1E, 0x80); err != nil {
 		return fmt.Errorf("選局の書き込み（reg 0x1e）: %w", err)
 	}
 	if err := f.demodWrite(reg1F, 0x08); err != nil {
 		return fmt.Errorf("選局の書き込み（reg 0x1f）: %w", err)
 	}
-	// 6. ステップ 8（0x01=0x40）・ステップ 9（0x23=0x4c）をもう 1 回。
+	// 7. ステップ 8（0x01=0x40）・ステップ 9（0x23=0x4c）をもう 1 回。
 	if err := f.demodWrite(regAGC1, 0x40); err != nil {
 		return fmt.Errorf("選局の書き込み（reg 0x01）: %w", err)
 	}
 	if err := f.demodWrite(regAGC23, 0x4c); err != nil {
 		return fmt.Errorf("選局の書き込み（reg 0x23）: %w", err)
 	}
-	// 7. 電源 off（生 I2C [0x80, 0x05, 0x00, 0x00]）。
+	// 8. 電源 off（生 I2C [0x80, 0x05, 0x00, 0x00]）。
 	if err := w(powerChip, 0x05, 0x00, 0x00); err != nil {
 		return fmt.Errorf("電源（0x80）を戻す: %w", err)
 	}

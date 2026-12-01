@@ -143,6 +143,43 @@ func findCall(calls []usbfs.ControlCall, pred func(usbfs.ControlCall) bool) int 
 	return -1
 }
 
+// i2cWrites は、0x0d/0x0e の呼び出しから、I2CWrite ごとのバイト列と
+// 0x0e の送りの呼び出し位置を取り出す
+// （frontend_test.go の tuneWrites と同じ考え方）。
+func i2cWrites(t *testing.T, calls []usbfs.ControlCall) ([][]byte, []int) {
+	t.Helper()
+	var writes [][]byte
+	var pos []int
+	var cur []byte
+	for i, c := range calls {
+		switch c.Request {
+		case asv5211.ReqI2CFill:
+			n := len(c.Data) - 1
+			p0 := byte(c.Value >> 8)
+			p1 := byte(c.Index)
+			p2 := byte(c.Index >> 8)
+			switch n {
+			case 3:
+				cur = append(cur, p0, p1, p2)
+			case 2:
+				cur = append(cur, p0, p1)
+			case 1:
+				cur = append(cur, p0)
+			default:
+				t.Fatalf("0x0d の dataLength が %d", n)
+			}
+		case asv5211.ReqI2CSend:
+			writes = append(writes, append([]byte(nil), cur...))
+			pos = append(pos, i)
+			cur = nil
+		}
+	}
+	if len(cur) != 0 {
+		t.Fatalf("0x0e で終わっていない I2C 書き込みがある: %x", cur)
+	}
+	return writes, pos
+}
+
 func TestStartSequence(t *testing.T) {
 	// 0x1a の nonce は固定の値を返す。
 	nonce := make([]byte, 16)
@@ -218,6 +255,24 @@ func TestStartSequence(t *testing.T) {
 	})
 	if !(iSeedLast < i05 && i05 < iFilter) {
 		t.Fatalf("0x05 の書き込みの順序が違う（シード %d、0x05 %d、フィルタ %d）", iSeedLast, i05, iFilter)
+	}
+	// 10B 書き込み（チューナー直接 I2C の交換）は、reg 0x05 のあと・
+	// フィルタ経路の前にあること。プローブの読みはモックでは 0 が 4 バイトなので、
+	// 書き込みは [0xc0, 0x10, 5a c6 b3 17 e2 0d f8 49]。
+	writes, wpos := i2cWrites(t, calls)
+	want10 := []byte{0xc0, 0x10, 0x5a, 0xc6, 0xb3, 0x17, 0xe2, 0x0d, 0xf8, 0x49}
+	i10 := -1
+	for j, w := range writes {
+		if bytes.Equal(w, want10) {
+			i10 = wpos[j]
+			break
+		}
+	}
+	if i10 < 0 {
+		t.Fatalf("10B 書き込み [0xc0, 0x10, 5a c6 b3 17 e2 0d f8 49] がない: %x", writes)
+	}
+	if !(i05 < i10 && i10 < iFilter) {
+		t.Fatalf("10B 書き込みの順序が違う（0x05 %d、10B %d、フィルタ %d）", i05, i10, iFilter)
 	}
 	// フィルタ経路の順序：0x04（66B 読み、wValue=0x0080）→ 0x09（wValue=0x0101）
 	// → 0x05×3（wValue=0x00bf/0x1fc1/0x1fc3、wIndex=0x000f/0x00ff/0x00ff）。

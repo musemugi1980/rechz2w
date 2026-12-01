@@ -63,14 +63,17 @@ mAgicTV 起動時の USB キャプチャ（`~/workspace/user/files/hz2w_mtv_star
   FilterRead は dataLength=1 固定のため、66B 読みには `FilterTableRead`、
   wIndex 付きの 0x05 書きには `FilterWriteIndexed` を新設した。
 - **チューンの前後（§7.2(c)）**：`frontend.Tune` は、チューナー直接 I2C の
-  確認（[0xc0, 0x00]＋4B 読み。読み値はログに残すだけ）→電源 on→
+  交換（[0xc0, 0x00]＋4B 読み→読み値から計算した [0xc0, 0x10, w0..w7] の
+  10B 書き込み。`internal/tenbyte`、定数 K = b3 17 5a c6 0d e2 49 f8。
+  TEN_BYTE_WRITE_ANALYSIS.md §3）→電源 on→
   0x1e/0x1f=0xa8→9 ステップ→0x1e=0x80・0x1f=0x08→ステップ 8・9 の繰り返し
   →電源 off を行う。復調器初期化表（26 行）は Tune 内で再実行しない。
   周波数の上限を 773 MHz から 774 MHz に上げた（キャプチャのチューンは
   773.142857 MHz、ワード 0xc149）。
 - **解除の順序（§7.2(d)）**：`Starter.Start` は、設定 5B 呼び出し→設定 9B
-  呼び出し→シード書き込み→reg 0x05=0xa0→チューナー直接 I2C の確認→
-  末尾の 9B 呼び出しの順で、両チューナー分（0x4a、0x4c）行う。
+  呼び出し→シード書き込み→reg 0x05=0xa0→チューナー直接 I2C の交換
+  （読み＋10B 書き込み）→末尾の 9B 呼び出しの順で、両チューナー分
+  （0x4a、0x4c）行う。
   0x1e1e7 相当のブロック書き込みは `asv5211.BlockWrite` として新設した
   （reg 0x02=長さ、0x38、0x40〜へ、0x00=0x0a）。ブロック書き込みのデータは
   ワイヤ形式のまま送る（T=1 フレームの解釈はコメントのみで、変換はしない）。
@@ -100,8 +103,9 @@ mAgicTV 起動時の USB キャプチャ（`~/workspace/user/files/hz2w_mtv_star
   rechz2w は 0x0d/0x0e の生 I2C のまま（実機でロックを確認済みのため変更しない）。
 - チューナー直接 I2C の確認は、両チューナーで同じ読み値になるが、
   どちらのチューナーに届いているかはブリッジの状態に依存し、未確認。
-- [0xc0, 0x10, …] の 10B 書き込みは、値がセッションごとに異なり生成規則が
-  未確定のため送らない。読み値と書き込み値はログに残すだけ。
+- [0xc0, 0x10, …] の 10B 書き込みは、生成規則が判明したため送るようになった
+  （2026-12-01。`internal/tenbyte`、TEN_BYTE_WRITE_ANALYSIS.md §3）。
+  計算は mtvManager.exe FUN_00510920 の規則で、読み値と固定定数 K だけから決まる。
 - `GuardedWrite` / `GuardedRead` は、呼び出しごとに nonce を取り直す
   （ATR の流れで実機確認済みのため変更しない）。
 

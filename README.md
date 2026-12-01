@@ -35,8 +35,8 @@ C/N の 25.00 dB は、生値 0 のときの既定値で、実測ではない。
 ## 使い方
 
 ```sh
-# ビルド
-go build ./...
+# ビルド（`go build ./...` はバイナリを置かないので、`-o` で指定する）
+go build -o rechz2w ./cmd/rechz2w
 
 # 機器の確認（cold ならファームウェアを送って warm にする）
 ./rechz2w probe --firmware /path/to/asv5211-firmware.bin
@@ -115,9 +115,12 @@ rechz2w record --channel N | --freq-mhz F --out FILE [--seed a|b|c|calc] [--inpu
 
 ストリーム開始の手順は、mAgicTV 起動時の USB キャプチャの記録に合わせた
 （MTV_START_CAPTURE_ANALYSIS.md §6.2）：解除（設定 5B 呼び出し→設定 9B 呼び出し→
-シード書き込み→reg 0x05=0xa0→チューナー直接 I2C の確認→末尾の 9B 呼び出し、
-両チューナー分）のあと、フィルタ経路（0x04 読み→0x09→約 150 ms 待機→
-0x05×3→BULK 読み開始→初回 BULK のあとに 0x06）で始める。
+シード書き込み→reg 0x05=0xa0→チューナー直接 I2C の交換（読み＋10B 書き込み）→
+末尾の 9B 呼び出し、両チューナー分）のあと、フィルタ経路（0x04 読み→0x09→
+約 150 ms 待機→0x05×3→BULK 読み開始→初回 BULK のあとに 0x06）で始める。
+10B 書き込みは、直前の 4B 読み値と固定定数 K = b3 17 5a c6 0d e2 49 f8 から
+計算する（mtvManager.exe FUN_00510920 の規則。TEN_BYTE_WRITE_ANALYSIS.md §3）。
+選局（`frontend.Tune`）でも同じ交換を、電源 on の前に行う。
 40B コマンドブロックの周期処理は、可変部 29B の生成規則が未確定のため
 観測のみで、能動的な周期書き込みは行わない（NOTES.md 参照）。
 

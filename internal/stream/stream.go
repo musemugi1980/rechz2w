@@ -26,6 +26,7 @@ import (
 
 	"rechz2w/internal/asv5211"
 	"rechz2w/internal/seed"
+	"rechz2w/internal/tenbyte"
 	"rechz2w/internal/usbfs"
 )
 
@@ -193,22 +194,29 @@ func (s *Starter) cardCommand(addr byte, wire []byte) error {
 	return nil
 }
 
-// tunerProbe はチューナー直接 I2C の確認（[0xc0, 0x00] 書き＋0x19 で 4B 読み）。
-// そのあとの [0xc0, 0x10, …] 10B 書き込みは、値がセッションごとに異なり
-// 生成規則が未確定のため送らない。読み値はログに残すだけ。
+// tunerProbe はチューナー直接 I2C の交換（[0xc0, 0x00] 書き＋0x19 で 4B 読み、
+// そのあと読み値から計算した [0xc0, 0x10, w0..w7] の 10B 書き込み）。
+// ベンダー (mtvManager.exe FUN_00510920) の生成規則による
+// （TEN_BYTE_WRITE_ANALYSIS.md §3）。
 // addr は、どの IC の番かを示すためのもの（探査のバイト列は両チューナーで同じ）。
 func (s *Starter) tunerProbe(addr byte) error {
 	v, err := s.bridge.RawI2CWriteRead(0xf0, []byte{0xc0, 0x00}, 4)
 	if err != nil {
 		return fmt.Errorf("チューナー直接 I2C の確認（0x%02x）: %w", addr, err)
 	}
-	fmt.Fprintf(s.Log, "チューナー直接 I2C の読み値（0x%02x）：% x（10B 書き込みは送らない）\n", addr, v)
+	var r [4]byte
+	copy(r[:], v)
+	payload := tenbyte.Payload(r)
+	fmt.Fprintf(s.Log, "チューナー直接 I2C の読み値（0x%02x）：% x → 10B 書き込み：% x\n", addr, v, payload)
+	if err := s.bridge.I2CWrite(0xf0, append([]byte{0xc0, 0x10}, payload[:]...)); err != nil {
+		return fmt.Errorf("チューナー直接 I2C の 10B 書き込み（0x%02x）: %w", addr, err)
+	}
 	return nil
 }
 
 // unlock はベンダーの解除ラウンド（MTV_START_CAPTURE_ANALYSIS.md §7.2(d)）を再現する。
 // 順序：設定 5B 呼び出し → 設定 9B 呼び出し → 各 IC について
-// シード書き込み → reg 0x05 → チューナー直接 I2C の確認 →
+// シード書き込み → reg 0x05 → チューナー直接 I2C の交換（読み＋10B 書き込み） →
 // 末尾の 9B 呼び出し。
 // 設定呼び出し（5B/9B）と末尾の 9B は、B-CAS スロットのある 1 系統目
 // （CardAddrs の先頭、ログでは 0x4a）にだけ送る。ログでは 2 系統目には
