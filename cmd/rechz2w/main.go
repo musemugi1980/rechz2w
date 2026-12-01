@@ -6,9 +6,10 @@
 // ふつうの録画ソフトではなく、基板の起動・選局・ストリーム開始を
 // 1 つずつ確かめるためのものである。
 //
-// ストリーム開始（record）は実機未検証の実験的機能である。
-// 選局・ロック・C/N までは HZ2W で実機確認済みだが、
-// TS が流れるかどうかは、実機での確認がまだない。
+// ストリーム開始（record）は 2026-12-01 に実機確認済み。
+// チューナー 0（--seed b）は DES・ECM・CW・MULTI2 まで通り、映像・音声とも
+// 復号できる。チューナー 1 は --no-card-init で TS が流れる（カードは
+// 0x4a 側にしかないため、メインは MULTI2 のまま。1seg は出る）。
 
 // Command rechz2w は GV-MVP/HZ2W の低レベル確認用の開発用コマンド。
 package main
@@ -35,17 +36,23 @@ import (
 const usage = `rechz2w — GV-MVP/HZ2W の地上波の録画を試す開発用コマンド
 
 使い方:
-  rechz2w probe   [--firmware FILE] [--tuner 0|1] [--warm] [--device PATH]
-  rechz2w tune    --channel N | --freq-mhz F [--firmware FILE] [--tuner 0|1] [--warm] [--device PATH] [--skip-demod-init] [--lock-timeout SEC]
-  rechz2w record  --channel N | --freq-mhz F --out FILE [--firmware FILE] [--tuner 0|1] [--warm] [--device PATH] [--seed a|b|c|calc] [--duration SEC] [--reg05 HEX] [--no-des] [--skip-demod-init] [--no-card-init] [--bulk-ep 81|82]
-  rechz2w card    [--firmware FILE] [--tuner 0|1] [--warm] [--device PATH]
-  rechz2w seed    [--input2 HEX] [--tgt39 HEX|auto] [--row all|table1:1|table1:63|table2:1|table2:63] [--firmware FILE] [--tuner 0|1] [--warm] [--device PATH]
+  rechz2w probe   [共通]
+  rechz2w tune    --channel N | --freq-mhz F [共通] [--skip-demod-init] [--lock-timeout SEC]
+  rechz2w record  --channel N | --freq-mhz F --out FILE [共通] [--seed a|b|c|calc] [--duration SEC] [--reg05 HEX] [--no-des] [--skip-demod-init] [--no-card-init] [--bulk-ep 81|82]
+  rechz2w card    [共通]
+  rechz2w seed    [--input2 HEX] [--tgt39 HEX|auto] [--row all|table1:1|table1:63|table2:1|table2:63] [共通]
+
+共通のフラグ:
+  --firmware FILE, --fw FILE   ファームウェア（asv5211-firmware.bin）の場所。cold の機器に送る
+  --tuner 0|1                  チューナー系統（既定 0。0 は 0x30/0x4a、1 は 0x34/0x4c）
+  --warm                       ファームウェア送信を省略し、warm の機器をそのまま使う
+  --device PATH                warm の機器ファイル（/dev/bus/usb/BBB/DDD）。空なら自動で探す
+  --debug                      USB の制御転送の記録を stderr に出す（RECHZ2W_USB_TRACE=1 と同じ）
 
 コマンド:
   probe   ファームウェア送信→基板の起動→基板情報→カード検出・ATR を表示する。
   tune    選局→ロック待ち→C/N を表示する。
   record  初期化→カード電源投入→解除→選局→フィルタ経路→ロック待ち→指定秒数受信→TS ファイルへ書き出す。
-          ストリーム開始は実機未検証の実験的機能。
   card    カード情報の問い合わせと ATR を表示する。
   seed    解除シードをホスト側で計算して表示する（デバイスは --tgt39 auto のときだけ使う）。
           --input2 と --tgt39 の既定値は、mAgicTV 起動時の USB キャプチャで
@@ -53,7 +60,7 @@ const usage = `rechz2w — GV-MVP/HZ2W の地上波の録画を試す開発用�
           既定値で計算した table2:1 のシードは、観測シード 1605a7ae… と一致する。
 
 firmware は I-O DATA の著作物で、リポジトリには含まれない。
---firmware で利用者指定のファイルを読むこと。
+--firmware（--fw）で利用者指定のファイルを読むこと。
 取り出しは maimainoue の fwtool（asv5211fw）を参照のこと。
 `
 
@@ -95,18 +102,25 @@ func main() {
 }
 
 // deviceFlags は、機器の開き方に共通のフラグ。
+// recgvmvp と同じく、--firmware には --fw の短縮形があり、
+// --debug は USB の制御転送の記録を stderr に出す（環境変数
+// RECHZ2W_USB_TRACE=1 と同じ）。
 type deviceFlags struct {
 	firmware string
+	fw       string // --firmware の短縮形
 	tuner    int
 	warm     bool
 	device   string
+	debug    bool
 }
 
 func addDeviceFlags(fs *flag.FlagSet, df *deviceFlags) {
 	fs.StringVar(&df.firmware, "firmware", "", "ファームウェア（asv5211-firmware.bin）の場所。cold の機器に送る")
+	fs.StringVar(&df.fw, "fw", "", "--firmware の短縮形")
 	fs.IntVar(&df.tuner, "tuner", 0, "チューナー系統（0 か 1）")
 	fs.BoolVar(&df.warm, "warm", false, "ファームウェア送信を省略し、warm の機器をそのまま使う")
 	fs.StringVar(&df.device, "device", "", "warm の機器ファイル（/dev/bus/usb/BBB/DDD）。空なら自動で探す")
+	fs.BoolVar(&df.debug, "debug", false, "USB の制御転送の記録を stderr に出す（RECHZ2W_USB_TRACE=1 と同じ）")
 }
 
 // openBoard は、共通の機器の開き方で Board を返す。
@@ -117,6 +131,11 @@ func openBoard(df *deviceFlags) (*board.Board, *board.CustomerInfo, error) {
 	if tuner != 0 && tuner != 1 {
 		return nil, nil, fmt.Errorf("--tuner は 0 か 1（%d）", df.tuner)
 	}
+	// --fw は --firmware の短縮形（recgvmvp と同じ）。
+	firmware := df.firmware
+	if firmware == "" {
+		firmware = df.fw
+	}
 	path := df.device
 	if !df.warm && path == "" {
 		cold, err := usbfs.Find(board.ColdID)
@@ -124,11 +143,11 @@ func openBoard(df *deviceFlags) (*board.Board, *board.CustomerInfo, error) {
 			return nil, nil, err
 		}
 		if len(cold) > 0 {
-			if df.firmware == "" {
+			if firmware == "" {
 				return nil, nil, fmt.Errorf("cold の機器（%s）が見つかった。--firmware でファームウェアを指定するか、--warm で warm の機器をそのまま使うこと", board.ColdID)
 			}
 			fmt.Fprintf(os.Stderr, "cold の機器 %s にファームウェアを送る…\n", cold[0])
-			if err := board.UploadFirmware(cold[0], df.firmware); err != nil {
+			if err := board.UploadFirmware(cold[0], firmware); err != nil {
 				return nil, nil, err
 			}
 			fmt.Fprintln(os.Stderr, "ファームウェアを送った。warm の機器が現れるのを待つ…")
@@ -152,6 +171,12 @@ func openBoard(df *deviceFlags) (*board.Board, *board.CustomerInfo, error) {
 	b, err := board.OpenWarm(path, tuner)
 	if err != nil {
 		return nil, nil, err
+	}
+	// --debug は USB の制御転送の記録を stderr に出す（環境変数
+	// RECHZ2W_USB_TRACE=1 と同じ。asv5211.New は環境変数だけを見るため、
+	// フラグの場合はここで Trace を付ける）。
+	if df.debug {
+		b.Bridge().Trace = os.Stderr
 	}
 	info, err := b.Open()
 	if err != nil {
@@ -378,7 +403,10 @@ func runProbe(args []string) error {
 	fs := flag.NewFlagSet("probe", flag.ExitOnError)
 	var df deviceFlags
 	addDeviceFlags(fs, &df)
-	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
+	fs.Usage = func() {
+		fmt.Fprint(os.Stderr, "使い方: rechz2w probe [共通]\n\nオプション:\n")
+		fs.PrintDefaults()
+	}
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -414,7 +442,10 @@ func runTune(args []string) error {
 	addFreqFlags(fs, &ff)
 	skipDemodInit := fs.Bool("skip-demod-init", false, "復調器初期化表を送らない（HZ2W への適用は未検証のため）")
 	lockTimeoutSec := fs.Int("lock-timeout", 30, "ロック待ちの秒数")
-	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
+	fs.Usage = func() {
+		fmt.Fprint(os.Stderr, "使い方: rechz2w tune --channel N | --freq-mhz F [共通] [--skip-demod-init] [--lock-timeout SEC]\n\nオプション:\n")
+		fs.PrintDefaults()
+	}
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -448,7 +479,10 @@ func runRecord(args []string) error {
 	skipDemodInit := fs.Bool("skip-demod-init", false, "復調器初期化表を送らない（HZ2W への適用は未検証のため）")
 	noCardInit := fs.Bool("no-card-init", false, "カードの電源投入（ATR）をしない（以前の挙動。カードの電源投入が失敗するときの回避用）")
 	bulkEpHex := fs.String("bulk-ep", "", "TS を受けるバルク IN エンドポイント（16 進数、81・82 のみ。既定はチューナーの BulkEndpoint()）")
-	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
+	fs.Usage = func() {
+		fmt.Fprint(os.Stderr, "使い方: rechz2w record --channel N | --freq-mhz F --out FILE [共通] [--seed a|b|c|calc] [--duration SEC] [--reg05 HEX] [--no-des] [--skip-demod-init] [--no-card-init] [--bulk-ep 81|82]\n\nオプション:\n")
+		fs.PrintDefaults()
+	}
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -554,7 +588,8 @@ func runRecord(args []string) error {
 	starter.Log = os.Stderr
 	// 解除ラウンドは両チューナー分行う（ベンダーの順序。1 系統目 0x4a、2 系統目 0x4c）。
 	starter.CardAddrs = []byte{board.Tuner(0).CardAddr(), board.Tuner(1).CardAddr()}
-	fmt.Fprintln(os.Stderr, "注意：ストリーム開始は実機未検証の実験的機能。TS が流れないことがある。")
+	// 2026-12-01 に実機確認済み（チューナー 0 は --seed b で全層通り、映像も
+	// 復号できる。チューナー 1 は --no-card-init で TS が流れる）。
 	// TS を受けるバルク IN エンドポイント。既定はチューナーの
 	// BulkEndpoint()（0x81 + チューナー番号）だが、チューナー 0 → 0x81 は
 	// 未検証の仮定（ベンダーのキャプチャで確かめられているのは
@@ -878,7 +913,10 @@ func runCard(args []string) error {
 	fs := flag.NewFlagSet("card", flag.ExitOnError)
 	var df deviceFlags
 	addDeviceFlags(fs, &df)
-	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
+	fs.Usage = func() {
+		fmt.Fprint(os.Stderr, "使い方: rechz2w card [共通]\n\nオプション:\n")
+		fs.PrintDefaults()
+	}
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -921,7 +959,10 @@ func runSeed(args []string) error {
 	input2Hex := fs.String("input2", defaultInput2Hex, "32B 入力の後半 16B（32 hex 文字）。既定は 01..10")
 	tgt39Hex := fs.String("tgt39", defaultTgt39Hex, "target+0x3e39 の 8B（16 hex 文字）または auto（デバイスの GetCusInfo から読む）。既定は 00000000000003ff")
 	row := fs.String("row", "all", "table1:1 / table1:63 / table2:1 / table2:63 / all（既定 all）")
-	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
+	fs.Usage = func() {
+		fmt.Fprint(os.Stderr, "使い方: rechz2w seed [--input2 HEX] [--tgt39 HEX|auto] [--row all|table1:1|table1:63|table2:1|table2:63] [共通]\n\nオプション:\n")
+		fs.PrintDefaults()
+	}
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
