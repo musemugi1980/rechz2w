@@ -210,7 +210,8 @@ func TestStartSequence(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	calls := mock.Calls
-	// 要求 0x06 は Start では送らない（初回 BULK のあとに ConfirmStart で送る）。
+	// 要求 0x06 は Start では送らない（record では FilterPathStart の直後に
+	// ConfirmStart で 1 回送る）。
 	for _, c := range calls {
 		if c.Request == asv5211.ReqStreamStart {
 			t.Fatalf("Start で要求 0x06 が送られている")
@@ -493,14 +494,15 @@ func recordingTune(mock *usbfs.Mock) (func() error, *[][2]int) {
 }
 
 // recordingWaitLock は TrySeeds のロック待ちフックの試験用。呼ばれるたびに、
-// その時点のガード付き書き込み数と 0x04 の読み出し数を記録する。
+// その時点のガード付き書き込み数と 0x04 の読み出し数と 0x06 の送信数を記録する。
 // ロック待ちはフィルタ経路のあとに呼ばれていれば、
-// ガード付きは 54 回×試行回数、0x04 は試行回数になっているはず
-// （1 試行の Unlock はガード付き 54 回、フィルタ経路は 0x04 を 1 回）。
-func recordingWaitLock(mock *usbfs.Mock) (func() error, *[][2]int) {
-	checks := new([][2]int)
+// ガード付きは 54 回×試行回数、0x04 は試行回数、0x06 は試行回数に
+// なっているはず（1 試行の Unlock はガード付き 54 回、フィルタ経路は 0x04 を
+// 1 回、フィルタ経路の直後に 0x06 を 1 回送る）。
+func recordingWaitLock(mock *usbfs.Mock) (func() error, *[][3]int) {
+	checks := new([][3]int)
 	return func() error {
-		g, f := 0, 0
+		g, f, s := 0, 0, 0
 		for _, c := range mock.Calls {
 			if c.Request == asv5211.ReqGuardedWrite {
 				g++
@@ -508,8 +510,11 @@ func recordingWaitLock(mock *usbfs.Mock) (func() error, *[][2]int) {
 			if c.Request == asv5211.ReqFilterRead {
 				f++
 			}
+			if c.Request == asv5211.ReqStreamStart {
+				s++
+			}
 		}
-		*checks = append(*checks, [2]int{g, f})
+		*checks = append(*checks, [3]int{g, f, s})
 		return nil
 	}, checks
 }
@@ -578,14 +583,16 @@ func TestTrySeeds(t *testing.T) {
 		}
 	}
 	// ロック待ちフックは試行ごとに 1 回、フィルタ経路のあとに
-	// 呼ばれていること（1 回目：ガード付き 54 回・0x04 1 回、
-	// 2 回目：ガード付き 108 回・0x04 2 回）。
+	// 呼ばれていること（1 回目：ガード付き 54 回・0x04 1 回・0x06 1 回、
+	// 2 回目：ガード付き 108 回・0x04 2 回・0x06 2 回）。
+	// 0x06 がロック待ちの時点で既に送られていることは、0x06 がフィルタ経路の
+	// 直後に送られ、初回チャンクのフックでは送られていないことの証拠。
 	if len(*waitLockChecks) != 2 {
 		t.Fatalf("ロック待ちは 2 回のはずが %d 回", len(*waitLockChecks))
 	}
-	for i, want := range [][2]int{{54, 1}, {108, 2}} {
+	for i, want := range [][3]int{{54, 1, 1}, {108, 2, 2}} {
 		if (*waitLockChecks)[i] != want {
-			t.Fatalf("試行 %d のロック待ちはガード付き %d 回・0x04 %d 回のときのはずが %v", i, want[0], want[1], (*waitLockChecks)[i])
+			t.Fatalf("試行 %d のロック待ちはガード付き %d 回・0x04 %d 回・0x06 %d 回のときのはずが %v", i, want[0], want[1], want[2], (*waitLockChecks)[i])
 		}
 	}
 	// 受信の開始は試行ごとに 1 回、フィルタ経路の前に呼ばれていること
@@ -605,6 +612,9 @@ func TestTrySeeds(t *testing.T) {
 		t.Fatalf("2 回目は 2 パケットのはずが %+v", results[1])
 	}
 	// 3 回目は試していない（Start は 2 回のはず）。
+	// 要求 0x06 は試行ごとにフィルタ経路の直後に 1 回だけ送られること。
+	// 2 回目の試行ではパケットが流れる（初回チャンクが届く）が、フックで
+	// 0x06 を送らないため、合計は 2 回のままであること。
 	var starts, stops int
 	for _, c := range mock.Calls {
 		if c.Request == asv5211.ReqStreamStart {
@@ -675,12 +685,14 @@ func TestTrySeedsAllZero(t *testing.T) {
 		}
 	}
 	// ロック待ちフックは試行ごとに 1 回、フィルタ経路のあとに呼ばれていること。
+	// 0x06 がロック待ちの時点で既に送られていることは、0x06 がフィルタ経路の
+	// 直後に送られ、初回チャンクのフックでは送られていないことの証拠。
 	if len(*waitLockChecks) != 2 {
 		t.Fatalf("ロック待ちは 2 回のはずが %d 回", len(*waitLockChecks))
 	}
-	for i, want := range [][2]int{{54, 1}, {108, 2}} {
+	for i, want := range [][3]int{{54, 1, 1}, {108, 2, 2}} {
 		if (*waitLockChecks)[i] != want {
-			t.Fatalf("試行 %d のロック待ちはガード付き %d 回・0x04 %d 回のときのはずが %v", i, want[0], want[1], (*waitLockChecks)[i])
+			t.Fatalf("試行 %d のロック待ちはガード付き %d 回・0x04 %d 回・0x06 %d 回のときのはずが %v", i, want[0], want[1], want[2], (*waitLockChecks)[i])
 		}
 	}
 	for _, r := range results {
@@ -1075,6 +1087,10 @@ func TestRecordOrder(t *testing.T) {
 	if err := s.FilterPathStart(); err != nil {
 		t.Fatalf("FilterPathStart: %v", err)
 	}
+	// record の順序：フィルタ経路の直後に 0x06 を 1 回送る。
+	if err := s.ConfirmStart(); err != nil {
+		t.Fatalf("ConfirmStart: %v", err)
+	}
 	if _, _, err := f.WaitLock(5 * time.Second); err != nil {
 		t.Fatalf("WaitLock: %v", err)
 	}
@@ -1140,6 +1156,28 @@ func TestRecordOrder(t *testing.T) {
 	if !(iInitFirst < iSeedFirst && iSeedFirst < iGuardLast && iGuardLast < iTune10 && iTune10 < iTuneStep1 && iTuneStep1 < iFilter && iFilter < iLockPollLast) {
 		t.Fatalf("record の順序が違う（初期化 %d、シード %d、解除末尾 %d、10B %d、ステップ 1 %d、フィルタ %d、ロック待ち %d）",
 			iInitFirst, iSeedFirst, iGuardLast, iTune10, iTuneStep1, iFilter, iLockPollLast)
+	}
+	// 要求 0x06 はフィルタ経路（0x04）のあと・ロック待ちの前に 1 回だけ
+	// 送られること（wValue=0x0001）。
+	var i06, n06 int = -1, 0
+	for i, c := range calls {
+		if c.Request == asv5211.ReqStreamStart {
+			n06++
+			// wValue はチャンネル番号（ここはチューナー0 なので 0x0000。
+			// チューナー1 なら 0x0001。TestStartSequence 参照）。
+			if c.Value != 0x0000 {
+				t.Fatalf("要求 0x06 の wValue は 0x0000 のはずが %#04x", c.Value)
+			}
+			if i06 < 0 {
+				i06 = i
+			}
+		}
+	}
+	if n06 != 1 {
+		t.Fatalf("要求 0x06 は 1 回のはずが %d 回", n06)
+	}
+	if !(iFilter < i06 && i06 < iLockPollLast) {
+		t.Fatalf("要求 0x06 の順序が違う（フィルタ %d、0x06 %d、ロック待ち %d）", iFilter, i06, iLockPollLast)
 	}
 }
 
@@ -1210,6 +1248,10 @@ func TestRecordOrderStreamFirst(t *testing.T) {
 	if err := s.FilterPathStart(); err != nil {
 		t.Fatalf("FilterPathStart: %v", err)
 	}
+	// record の順序：フィルタ経路の直後に 0x06 を 1 回送る。
+	if err := s.ConfirmStart(); err != nil {
+		t.Fatalf("ConfirmStart: %v", err)
+	}
 	// フィルタ表の読み出し（0x04）は、受信の開始よりあとであること。
 	// startAt は受信の開始時点の呼び出し数なので、それより前の
 	// 位置（インデックス < startAt）にフィルタの読み出しがあってはならない。
@@ -1233,16 +1275,51 @@ func TestRecordOrderStreamFirst(t *testing.T) {
 		t.Fatalf("WaitLock: %v", err)
 	}
 	var out bytes.Buffer
-	hooked := 0
-	packets, _, err := CaptureStreamBuffered(bulk, pre, nil, 5*time.Second, &out, func() { hooked++ })
+	// record では 0x06 に初回チャンクのフックを使わない（フィルタ経路の
+	// 直後に 1 回送り済み）。nil を渡してもパケットが流れること。
+	packets, _, err := CaptureStreamBuffered(bulk, pre, nil, 5*time.Second, &out, nil)
 	if err != nil {
 		t.Fatalf("CaptureStream: %v", err)
 	}
 	if packets != 2 {
 		t.Fatalf("パケットは 2 個のはずが %d 個", packets)
 	}
-	if hooked != 1 {
-		t.Fatalf("フックは初回チャンクで 1 回だけのはずが %d 回", hooked)
+	// 要求 0x06 はフィルタ経路（0x04）のあと・ロック待ちの前に 1 回だけ
+	// 送られること。チャンクが流れたあとも、フックで 2 回目が送られてはならない。
+	var i06, n06 int = -1, 0
+	var lastReg2 byte = 0xff
+	iLockPollFirst := -1
+	for i, c := range mock.Calls {
+		if c.Request == asv5211.ReqStreamStart {
+			n06++
+			// wValue はチャンネル番号（ここはチューナー0 なので 0x0000。
+			// チューナー1 なら 0x0001。TestStartSequence 参照）。
+			if c.Value != 0x0000 {
+				t.Fatalf("要求 0x06 の wValue は 0x0000 のはずが %#04x", c.Value)
+			}
+			if i06 < 0 {
+				i06 = i
+			}
+		}
+		if c.Request == asv5211.ReqI2CFill && len(c.Data)-1 == 2 {
+			if byte(c.Value>>8) == 0x30 {
+				lastReg2 = byte(c.Index)
+			} else {
+				lastReg2 = 0xff
+			}
+		}
+		if c.Request == asv5211.ReqRawI2CRead && (lastReg2 == 0x80 || lastReg2 == 0xb0) && iLockPollFirst < 0 {
+			iLockPollFirst = i
+		}
+	}
+	if n06 != 1 {
+		t.Fatalf("要求 0x06 は 1 回のはずが %d 回", n06)
+	}
+	if iLockPollFirst < 0 {
+		t.Fatalf("ロックのポーリングが見つからない")
+	}
+	if !(iFilter < i06 && i06 < iLockPollFirst) {
+		t.Fatalf("要求 0x06 の順序が違う（フィルタ %d、0x06 %d、ロック待ち %d）", iFilter, i06, iLockPollFirst)
 	}
 	// 統計は Stop のあとで読む。
 	bulk.Stop()

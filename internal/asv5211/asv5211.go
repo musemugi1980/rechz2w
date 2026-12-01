@@ -364,7 +364,9 @@ func (b *Bridge) FilterWriteChannel(channel int, reg, value uint8) error {
 // ベンダーでは初回 BULK の後に 1 回だけ送っているため、開始命令ではなく
 // 開始後の状態読みとみられる（MTV_START_CAPTURE_ANALYSIS.md §6、NOTES.md）。
 // ストリーム開始の本体はフィルタ経路（stream.Starter の filterPathStart）で、
-// こちらは初回 BULK のあとに ConfirmStart から呼ぶ。
+// こちらはフィルタ経路の直後に ConfirmStart から 1 回だけ呼ぶ
+// （ベンダーでは初回 BULK のあとだが、rechz2w は初回 BULK を受け取った
+// ことがないため）。
 func (b *Bridge) StreamStart(channel uint8) error {
 	_, err := b.rawCommand(ReqStreamStart, uint16(channel), 0, 1)
 	return err

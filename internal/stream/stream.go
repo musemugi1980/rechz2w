@@ -256,7 +256,7 @@ func (s *Starter) Unlock(seed Seed) error {
 }
 
 // FilterPathStart はベンダーのフィルタ経路でのストリーム開始手順（選局のあと、ロック待ちの前）。
-// 0x06 はここでは送らない。初回 BULK の後に ConfirmStart で送る。
+// 0x06 はここでは送らない。呼び出し側がこの直後に ConfirmStart で 1 回送る。
 //
 // 手順（MTV_START_CAPTURE_ANALYSIS.md §6・§7.2(b)）：
 //  1. フィルタ表の読み出し（0x04、66B）。
@@ -307,8 +307,9 @@ func (s *Starter) FilterPathStart() error {
 // あいだに選局を、ロック待ちフック（waitLock 引数）でフィルタ経路のあとに
 // ロック待ちを挟む。
 //
-// 要求 0x06 は Start では送らない。初回 BULK のあとに ConfirmStart で送る。
-// CaptureWithHook のフックから呼ぶこと。
+// 要求 0x06 は Start では送らない。record では FilterPathStart の直後に
+// ConfirmStart で 1 回送る（初回 BULK を受け取ったことがないため、
+// 初回 BULK のあとのフックだけでは 0x06 が一度も送られなかった）。
 func (s *Starter) Start(seed Seed) error {
 	if err := s.Unlock(seed); err != nil {
 		return err
@@ -321,13 +322,14 @@ func (s *Starter) Start(seed Seed) error {
 }
 
 // ConfirmStart は要求 0x06（開始後の状態読み）を送る。
-// ベンダーでは初回 BULK（51B）の後に送っているため、Start では送らず、
-// Capture の初回チャンクのフックから呼ぶ。
+// ベンダーでは初回 BULK（51B）の後に送っているが、rechz2w は初回 BULK を
+// 受け取ったことがなく、初回チャンクのフックだけでは 0x06 が一度も
+// 送られなかったため、record ではフィルタ経路の直後に 1 回送る。
 func (s *Starter) ConfirmStart() error {
 	if err := s.bridge.StreamStart(s.Channel); err != nil {
 		return fmt.Errorf("要求 0x06: %w", err)
 	}
-	fmt.Fprintln(s.Log, "要求 0x06 を送った（初回 BULK のあとの状態読み）。")
+	fmt.Fprintln(s.Log, "要求 0x06 を送った（フィルタ経路の直後の状態読み）。")
 	return nil
 }
 
@@ -373,10 +375,12 @@ type TrialResult struct {
 
 // TrySeeds は候補のシードを順に試す。各候補について Unlock（解除ラウンド）→
 // tune（選局だけ。nil なら省略）→バルク受信の開始（URB を投げておく）→
-// FilterPathStart（フィルタ経路）→ waitLock（ロック待ち。nil なら省略。
-// 待ちのあいだに届いたチャンクは DrainWhile でためておく）→
-// trial の間だけバルク IN を読んでパケット数を数え → 受信の停止 →
-// Stop（0x07）する。初回 BULK のあとに 0x06 を送る（ベンダーの順序）。
+// FilterPathStart（フィルタ経路）→ 要求 0x06 を 1 回送る → waitLock
+// （ロック待ち。nil なら省略。待ちのあいだに届いたチャンクは DrainWhile で
+// ためておく）→ trial の間だけバルク IN を読んでパケット数を数え →
+// 受信の停止 → Stop（0x07）する。0x06 はベンダーでは初回 BULK のあとに
+// 送るが、rechz2w は初回 BULK を受け取ったことがないため、フィルタ経路の
+// 直後に無条件で 1 回送る。
 // 受信をフィルタ経路の前に始めるのは、機器がフィルタのリセット（0x09）の
 // ときに URB が待っているとストリームを流し始めるらしいためで、
 // フィルタ経路のあとで受信を始める順序では TS が 0 パケットだった。
@@ -419,6 +423,13 @@ func TrySeeds(s *Starter, src StreamSource, ep uint8, seeds []Seed, trial time.D
 			results = append(results, TrialResult{Row: sd.Name, Packets: 0, Err: err})
 			continue
 		}
+		// 要求 0x06 をフィルタ経路の直後に 1 回送る。ベンダーでは初回 BULK
+		// のあとに送っているが、rechz2w は初回 BULK を受け取ったことが
+		// ないため、初回チャンクのフックだけでは 0x06 が一度も送られ
+		// なかった。失敗しても警告だけ出して試行を続ける。
+		if err := s.ConfirmStart(); err != nil {
+			fmt.Fprintf(log, "候補 %s: 要求 0x06 に失敗（警告。試行は続ける）: %v\n", sd.Name, err)
+		}
 		// ロック待ち（フィルタ経路のあと）。ベンダーの順序では初回 BULK
 		// 51B がロック待ちのあいだに届く。待ちのあいだに届いたチャンクは
 		// DrainWhile でためておき、試行の受信の最初に流す（捨てない）。
@@ -434,12 +445,7 @@ func TrySeeds(s *Starter, src StreamSource, ep uint8, seeds []Seed, trial time.D
 				continue
 			}
 		}
-		onFirst := func() {
-			if err := s.ConfirmStart(); err != nil {
-				fmt.Fprintf(log, "候補 %s: 要求 0x06 に失敗: %v\n", sd.Name, err)
-			}
-		}
-		packets, _, err := CaptureStreamBuffered(bulk, pre, nil, trial, io.Discard, onFirst)
+		packets, _, err := CaptureStreamBuffered(bulk, pre, nil, trial, io.Discard, nil)
 		bulk.Stop()
 		_ = s.Stop()
 		if err != nil {
@@ -655,8 +661,9 @@ func DrainWhile(stream ChunkStream, fn func() error) ([][]byte, error) {
 // リセット（0x09）のときに URB が待っているとストリームを流し始めるらしく、
 // フィルタ経路のあとで受信を始める順序では TS が 0 パケットだった。
 // 受信の窓（duration）は、ロック待ちのあとから数える（ストリームの開始からではない）。
-// 初回のチャンクが届いたときに onFirstChunk を呼ぶ（ベンダーの順序：
-// 初回 BULK のあとに要求 0x06）。onFirstChunk が nil なら呼ばない。
+// 初回のチャンクが届いたときに onFirstChunk を呼ぶ。onFirstChunk が nil なら呼ばない。
+// record では 0x06 に onFirstChunk を使わない（フィルタ経路の直後に
+// ConfirmStart で 1 回送る）。
 // DES の復号は cipher が nil でなければ行う。
 // 返り値は、書いたパケットの数と、読み出したバイト数。
 func CaptureStream(stream ChunkStream, cipher *StreamCipher, duration time.Duration, w io.Writer, onFirstChunk func()) (packets int, bytesRead int64, err error) {
@@ -667,13 +674,9 @@ func CaptureStream(stream ChunkStream, cipher *StreamCipher, duration time.Durat
 // 流してから、duration のあいだストリームから読む。pre は、ロック待ちの
 // あいだに DrainWhile でためたチャンク（ベンダーでは初回 BULK 51B が
 // ロック待ちのあいだに届く）。pre のチャンクも TS として数え、
-// onFirstChunk は pre の先頭でも呼ぶ（初回 BULK のあとに要求 0x06）。
+// onFirstChunk は pre の先頭でも呼ぶ。
 // 受信の窓（duration）は、pre を流し終わってから数える。
 // pre が空なら CaptureStream と同じ。
-// 0x06 を送るタイミングは、ベンダーでは初回 BULK の直後（ロック待ちの
-// あいだ）だが、ここでは pre を流すとき（ロック待ちのあと）になる。
-// 0x06 は状態読みで、ベンダーの本格的な流れは 0x06 ではなく復調器の
-// ロックで始まる（0x06 の 2.9 秒あと）ため、この遅れは問題にならないはず。
 func CaptureStreamBuffered(stream ChunkStream, pre [][]byte, cipher *StreamCipher, duration time.Duration, w io.Writer, onFirstChunk func()) (packets int, bytesRead int64, err error) {
 	aligner := &Aligner{}
 	decrypted := make([]byte, PacketSize)

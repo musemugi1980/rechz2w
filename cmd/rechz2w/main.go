@@ -485,6 +485,13 @@ func runRecord(args []string) error {
 		return err
 	}
 	defer starter.Stop()
+	// 要求 0x06 をフィルタ経路の直後に 1 回送る。ベンダーでは初回 BULK の
+	// あとに送っているが、rechz2w は初回 BULK を受け取ったことがなく、
+	// 初回チャンクのフックだけでは 0x06 が一度も送られなかった。
+	// 失敗しても警告だけ出して録画を続ける。
+	if err := starter.ConfirmStart(); err != nil {
+		fmt.Fprintf(os.Stderr, "要求 0x06 に失敗（警告。録画は続ける）: %v\n", err)
+	}
 	var cipher *stream.StreamCipher
 	if !*noDES && seed.HasDES() {
 		c, err := stream.NewStreamCipher(seed.Whitening, seed.KeyHead, seed.KeyTail)
@@ -501,12 +508,6 @@ func runRecord(args []string) error {
 		return err
 	}
 	defer f.Close()
-	// 初回 BULK のあとに要求 0x06 を送る（ベンダーの順序）。
-	onFirst := func() {
-		if err := starter.ConfirmStart(); err != nil {
-			fmt.Fprintf(os.Stderr, "要求 0x06 に失敗: %v\n", err)
-		}
-	}
 	// ロック待ち（フィルタ経路のあと）。待ちのあいだに届いたチャンクは
 	// DrainWhile でためておく。ベンダーでは初回 BULK 51B がロック待ちの
 	// あいだに届く。受信のチャンネルは 8 個しかためられず、読む人が
@@ -521,7 +522,7 @@ func runRecord(args []string) error {
 	}
 	// 受信の窓（--duration）は、ロック待ちのあとから数える。
 	// ロック待ちのあいだに届いたチャンク（pre）は、窓の最初に流す。
-	packets, n, err := stream.CaptureStreamBuffered(bulk, pre, cipher, time.Duration(*durationSec)*time.Second, f, onFirst)
+	packets, n, err := stream.CaptureStreamBuffered(bulk, pre, cipher, time.Duration(*durationSec)*time.Second, f, nil)
 	bulk.Stop()
 	if err != nil {
 		return err
@@ -617,17 +618,18 @@ func runRecordCalc(b *board.Board, info *board.CustomerInfo, fe *frontend.Fronte
 		return err
 	}
 	defer starter.Stop()
+	// 要求 0x06 をフィルタ経路の直後に 1 回送る。ベンダーでは初回 BULK の
+	// あとに送っているが、rechz2w は初回 BULK を受け取ったことがなく、
+	// 初回チャンクのフックだけでは 0x06 が一度も送られなかった。
+	// 失敗しても警告だけ出して録画を続ける。
+	if err := starter.ConfirmStart(); err != nil {
+		fmt.Fprintf(os.Stderr, "要求 0x06 に失敗（警告。録画は続ける）: %v\n", err)
+	}
 	f, err := os.Create(out)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	// 初回 BULK のあとに要求 0x06 を送る（ベンダーの順序）。
-	onFirst := func() {
-		if err := starter.ConfirmStart(); err != nil {
-			fmt.Fprintf(os.Stderr, "要求 0x06 に失敗: %v\n", err)
-		}
-	}
 	// ロック待ち（フィルタ経路のあと）。待ちのあいだに届いたチャンクは
 	// DrainWhile でためておく（ベンダーでは初回 BULK 51B がロック待ちの
 	// あいだに届く）。
@@ -640,7 +642,7 @@ func runRecordCalc(b *board.Board, info *board.CustomerInfo, fe *frontend.Fronte
 	}
 	// 受信の窓（--duration）は、ロック待ちのあとから数える。
 	// ロック待ちのあいだに届いたチャンク（pre）は、窓の最初に流す。
-	packets, n, err := stream.CaptureStreamBuffered(bulk, pre, nil, time.Duration(durationSec)*time.Second, f, onFirst)
+	packets, n, err := stream.CaptureStreamBuffered(bulk, pre, nil, time.Duration(durationSec)*time.Second, f, nil)
 	bulk.Stop()
 	if err != nil {
 		return err
