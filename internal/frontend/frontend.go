@@ -199,6 +199,17 @@ func (f *Frontend) Init() error {
 	if err := f.tunerWrite(0x10, 0x40); err != nil {
 		return err
 	}
+	// 0x34（チューナー1）の復調器は、ベンダー（mAgicTV）が初期化表を
+	// 2 回実行している（123.0s と 125.1s、MTV_START_CAPTURE_ANALYSIS.md
+	// §4）。1 回だけだとロックしない（0x80=0xaf、0xb0=0xa0 のまま）
+	// ため、2 回目を実行する。電源が入っているあいだに行う。
+	if f.DemodAddr == 0x34 {
+		for _, kv := range demodInitTable {
+			if err := f.demodWrite(kv[0], kv[1]); err != nil {
+				return fmt.Errorf("復調器再初期化（0x%02x）: %w", kv[0], err)
+			}
+		}
+	}
 	if err := w(powerChip, 0x05, 0x00, 0x00); err != nil {
 		return fmt.Errorf("電源（0x80）を戻す: %w", err)
 	}

@@ -294,11 +294,13 @@ func TestDemodInitTable(t *testing.T) {
 // 有力な原因だった。
 func TestInitFinal1C(t *testing.T) {
 	for _, tc := range []struct {
-		demod uint8
-		want  byte
+		demod    uint8
+		want     byte
+		writes   int // I2C 書き込みの回数。0x34 は再初期化（26 行）が増える。
+		powerOff int // 電源 off の書き込みの番号。
 	}{
-		{0x30, 0x2a},
-		{0x34, 0x3a},
+		{0x30, 0x2a, 51, 50},
+		{0x34, 0x3a, 77, 76},
 	} {
 		mock := &usbfs.Mock{}
 		f := New(asv5211.New(mock), tc.demod)
@@ -309,8 +311,9 @@ func TestInitFinal1C(t *testing.T) {
 		writes := tuneWrites(t, mock.Calls)
 		// 電源 on(1)＋選択(1)＋初期化表(26)＋選択(1)＋チューナー表(19)
 		// ＋最後の 0x1c(1)＋チューナー 0x10=0x40(1)＋電源 off(1) = 51 回。
-		if len(writes) != 51 {
-			t.Fatalf("Init(0x%02x) の I2C 書き込みは 51 回のはずが %d 回: %x", tc.demod, len(writes), writes)
+		// 0x34 は復調器初期化表の再実行（26 行）が増えて 77 回。
+		if len(writes) != tc.writes {
+			t.Fatalf("Init(0x%02x) の I2C 書き込みは %d 回のはずが %d 回: %x", tc.demod, tc.writes, len(writes), writes)
 		}
 		// 初期化表の 0x1c（書き込み 9）は両系統とも 0x3a。
 		if !bytes.Equal(writes[9], []byte{tc.demod, 0x1c, 0x3a}) {
@@ -324,8 +327,58 @@ func TestInitFinal1C(t *testing.T) {
 		if !bytes.Equal(writes[49], []byte{tc.demod, 0xfe, 0xc0, 0x10, 0x40}) {
 			t.Fatalf("Init(0x%02x) の書き込み 49 はチューナー 0x10=0x40 のはずが % x", tc.demod, writes[49])
 		}
-		if !bytes.Equal(writes[50], []byte{0x80, 0x05, 0x00, 0x00}) {
-			t.Fatalf("Init(0x%02x) の書き込み 50 は電源 off のはずが % x", tc.demod, writes[50])
+		if !bytes.Equal(writes[tc.powerOff], []byte{0x80, 0x05, 0x00, 0x00}) {
+			t.Fatalf("Init(0x%02x) の書き込み %d は電源 off のはずが % x", tc.demod, tc.powerOff, writes[tc.powerOff])
 		}
+	}
+}
+
+// TestInitReinitializesDemod34 は、0x34（チューナー1）の Init が
+// 復調器初期化表を 2 回実行することを確かめる。
+// mAgicTV キャプチャ：ベンダーは 0x34 の初期化表を 123.0s と 125.1s の
+// 2 回実行している。1 回だけだとチューナー 1 がロックしない
+// （0x80=0xaf、0xb0=0xa0 のまま）。
+// 再実行するのは復調器の表だけで、チューナーの表は 1 回だけ。
+func TestInitReinitializesDemod34(t *testing.T) {
+	mock := &usbfs.Mock{}
+	f := New(asv5211.New(mock), 0x34)
+	f.Sleep = func(time.Duration) {}
+	if err := f.Init(); err != nil {
+		t.Fatalf("Init(0x34): %v", err)
+	}
+	writes := tuneWrites(t, mock.Calls)
+	count := func(want []byte) int {
+		n := 0
+		for _, w := range writes {
+			if bytes.Equal(w, want) {
+				n++
+			}
+		}
+		return n
+	}
+	// 復調器初期化表の先頭行 [0x34, 0x03, 0x80] は 2 回（初回と再実行）。
+	if got := count([]byte{0x34, 0x03, 0x80}); got != 2 {
+		t.Fatalf("0x34 の初期化表 [0x03, 0x80] は 2 回のはずが %d 回", got)
+	}
+	// チューナー初期化表の先頭行は 1 回だけ（再実行しない）。
+	if got := count([]byte{0x34, 0xfe, 0xc0, 0x2c, 0x34}); got != 1 {
+		t.Fatalf("0x34 のチューナー表 [0x2c, 0x34] は 1 回のはずが %d 回", got)
+	}
+	// 0x30 は再実行しない：初期化表の先頭行は 1 回だけ。
+	mock30 := &usbfs.Mock{}
+	f30 := New(asv5211.New(mock30), 0x30)
+	f30.Sleep = func(time.Duration) {}
+	if err := f30.Init(); err != nil {
+		t.Fatalf("Init(0x30): %v", err)
+	}
+	writes30 := tuneWrites(t, mock30.Calls)
+	n30 := 0
+	for _, w := range writes30 {
+		if bytes.Equal(w, []byte{0x30, 0x03, 0x80}) {
+			n30++
+		}
+	}
+	if n30 != 1 {
+		t.Fatalf("0x30 の初期化表 [0x03, 0x80] は 1 回のはずが %d 回", n30)
 	}
 }
