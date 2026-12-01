@@ -227,8 +227,11 @@ func (e *ecmFeedWriter) Write(p []byte) (int, error) {
 
 // startCWExchange は、録画中の ECM→CW の交換を別のゴルーチンで始める。
 // cardObj が nil（--no-card-init）のときは何もしない（exchanger は nil）。
-// INT（90 30）は BlockWrite で送られていて、その PCB が 0x40（N(S)=1）
-// だったため、次は N(S)=0 から始める（SetNextNS(0)）。
+// N(S) は、直前に送った INT（90 30）が残したカウンタをそのまま使う。
+// INT が成功すれば次は N(S)=1、却下・失敗すればカードの期待する N(S)
+// （GetSystemKey が合わせたもの）になる。ここで SetNextNS(0) を呼ぶと、
+// 成功した INT のあとで最初の ECM が N(S)=0 になって再送扱いになるため、
+// 呼ばない。GetSystemKey を呼ばずにここを呼んではいけない。
 // 返す cancel を呼ぶと交換が止まる。呼び出し側は、録画のあとで cancel を
 // 呼ぶこと（defer でもよい）。exchanger は、MULTI2 復号のための
 // LatestCW の口として返す。
@@ -236,7 +239,6 @@ func startCWExchange(cardObj *card.Card, ext *ecm.Extractor) (*stream.CWExchange
 	if cardObj == nil {
 		return nil, func() {}
 	}
-	cardObj.SetNextNS(0)
 	exchanger := stream.NewCWExchanger(cardObj, ext)
 	exchanger.Log = os.Stderr
 	ctx, cancel := context.WithCancel(context.Background())
@@ -568,8 +570,10 @@ func runRecord(args []string) error {
 		return err
 	}
 	// INT（90 30）でシステム鍵と CBC 初期値を取る。CW 交換のゴルーチンを
-	// 始める前に送る（カードの N(S) を動かさないため、GetSystemKey の
-	// コメント参照）。失敗しても警告だけで、MULTI2 なしで録画を続ける。
+	// 始める前に送る。GetSystemKey は、カードの期待する N(S) で INT を送り、
+	// カウンタを CW 交換の最初の ECM に合う値に残す（成功すれば N(S)=1、
+	// 却下・失敗すればカードの期待する N(S)）。失敗しても警告だけで、
+	// MULTI2 なしで録画を続ける。
 	var sysKey *card.SystemKeyInfo
 	if cardObj != nil {
 		info, err := cardObj.GetSystemKey()
@@ -721,8 +725,10 @@ func runRecordCalc(b *board.Board, info *board.CustomerInfo, fe *frontend.Fronte
 		return err
 	}
 	// INT（90 30）でシステム鍵と CBC 初期値を取る。CW 交換のゴルーチンを
-	// 始める前に送る（カードの N(S) を動かさないため、GetSystemKey の
-	// コメント参照）。失敗しても警告だけで、MULTI2 なしで録画を続ける。
+	// 始める前に送る。GetSystemKey は、カードの期待する N(S) で INT を送り、
+	// カウンタを CW 交換の最初の ECM に合う値に残す（成功すれば N(S)=1、
+	// 却下・失敗すればカードの期待する N(S)）。失敗しても警告だけで、
+	// MULTI2 なしで録画を続ける。
 	// 計算シードでは DES を外していないため、ECM が抽出できず CW も来ない
 	// ことが多いが、配線は通常の録画と同じにする。
 	var sysKey *card.SystemKeyInfo

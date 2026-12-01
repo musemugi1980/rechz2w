@@ -414,9 +414,10 @@ func (c *Card) nextPCB() byte {
 }
 
 // SetNextNS は、次に送る I ブロックの N(S) を決める。
-// カード初期化のときに INT（90 30）が BlockWrite で送られていて、
-// その I ブロックの PCB が 0x40（N(S)=1）だった場合、
-// カードは次に N(S)=0 を待っているため、SetNextNS(0) を呼ぶ。
+// GetSystemKey が INT を送るとき、カウンタはカードの期待する N(S) に
+// 合わせてある（成功すれば次はその反対、却下されれば送った N(S) のまま）。
+// CW 交換はそのカウンタをそのまま使う（startCWExchange はもう
+// SetNextNS(0) を呼ばない）。
 func (c *Card) SetNextNS(ns int) {
 	c.seqMu.Lock()
 	defer c.seqMu.Unlock()
@@ -479,8 +480,10 @@ func (c *Card) ProcessECM(ecm []byte) ([16]byte, error) {
 
 // CardInfo はカード情報の問い合わせ（I ブロック、INF = 90 32 00 00 00）を送る。
 // リセット直後の最初の I ブロックで、PCB は 0x00（N(S)=0）に固定する。
-// N(S) のカウンタは進めない。ECM の交換は、INT（90 30）のあとに
-// SetNextNS(0) で合わせる。
+// N(S) のカウンタは進めない。解除ラウンドの INT（N(S)=1）のあと、
+// カードは次に N(S)=0 を待っている。GetSystemKey がその N(S)=0 で
+// INT を送り、成功すればカウンタは N(S)=1 に進む。CW 交換はその
+// カウンタをそのまま使う。
 func (c *Card) CardInfo() ([]byte, error) {
 	return c.Exchange(BuildT1Frame(0x00, 0x00, []byte{0x90, 0x32, 0x00, 0x00, 0x00}))
 }
@@ -496,39 +499,67 @@ type SystemKeyInfo struct {
 }
 
 // intFrame は INT の APDU（90 30 00 00 00）を T=1 の I ブロックにする。
-// PCB は 0x40（N(S)=1）に固定する。
-func intFrame() []byte {
-	return BuildT1Frame(0x00, 0x40, []byte{0x90, 0x30, 0x00, 0x00, 0x00})
+// pcb は nextPCB の返す値（送る N(S)）。GetSystemKey は、カードの
+// 期待する N(S) をカウンタから取る。
+func intFrame(pcb byte) []byte {
+	return BuildT1Frame(0x00, pcb, []byte{0x90, 0x30, 0x00, 0x00, 0x00})
+}
+
+// isRBlock は、ブロックが R ブロック（受信準備・再送の要求）かどうかを返す。
+// R ブロックの PCB は 0x80（N(R)=0）か 0x90（N(R)=1）に、
+// 下位 2 ビットのエラーコード（00=なし、01=EDC エラー、10=その他の
+// エラー）が付いたもの。I ブロック（0x00/0x40、チェイン付きは
+// 0x20/0x60）や S ブロック（0xc1 など）とは PCB の上位 2 ビットで区別する。
+func isRBlock(frame []byte) bool {
+	return len(frame) >= 2 && frame[1]&0xc0 == 0x80
 }
 
 // GetSystemKey は INT（90 30）をカードに送り、システム鍵と CBC 初期値を返す。
 // 応答の読み方（recfriio internal/bcas/bcas.go connect() と同じ）：
 // INF が 57 バイト以上で、r[4:6] が 0x2100、システム鍵が r[16:48]（32B）、
 // CBC 初期値が r[48:56]（8B）、カード番号が r[8:14]（6B）。
-// T=1 の N(S) について：この INT は、解除ラウンドの末尾で BlockWrite により
-// すでに一度送られている（その PCB も 0x40）。カードは次に N(S)=0 を
-// 待っているはずで、ここで N(S)=1 の I ブロックを送ると、T=1 の再送と
-// みなされて前回の INT 応答が返ってくるはずである（ISO 7816-3）。
-// そのため PCB は 0x40 に固定し、N(S) のカウンタは進めない。
-// こうすれば、続く CW 交換の最初の ECM が N(S)=0 になる実績ある順序
-// （INT(1) → ECM(0) → ECM(1)…）が崩れない。nextPCB() で N(S)=0 の
-// INT を送ると、カードは次に N(S)=1 を待つようになり、startCWExchange
-// の SetNextNS(0) とぶつかって最初の ECM が再送扱いになるため、
-// ここでは 0x40 固定を選ぶ。判断の記録は NOTES.md 参照。
-// 応答の PCB が 0x40 でない、短い、番号が 0x2100 でないときはエラーを返す。
-// 失敗しても、呼び出し側は警告だけで MULTI2 なしの録画にすればよい
-// （録画そのものは止めない）。
+// T=1 の N(S) について。GetSystemKey を呼ぶ時点の順序は、カード情報の
+// 問い合わせ（N(S)=0）→解除ラウンドの INT（BlockWrite、N(S)=1）で、
+// カードは次に N(S)=0 を待っている。カウンタも 0 のまま（CardInfo も
+// BlockWrite も進めない）なので、nextPCB() で N(S)=0 の INT を送る。
+// 成功すればカードは次に N(S)=1 を待ち、カウンタも 1 に進んでいるため、
+// 続く CW 交換の最初の ECM は N(S)=1 になる。
+// 以前の実装は PCB を 0x40（N(S)=1）に固定し、「再送とみなされて前回の
+// INT 応答が返ってくるはず」としていたが、2026-12-01 の実機では
+// カードは R ブロック `00 82 00 82`（N(R)=0、エラーコード 2「その他」）
+// を返して INT を却下した。このカードは、重複した N(S) を再送ではなく
+// 順序エラーとして R ブロックで返す。却下された INT はカードの期待を
+// 動かさないので、カウンタを R ブロックの N(R) に戻し、CW 交換が
+// カードの期待する N(S) から始まるようにする。チェインは要らない：
+// IFS の応答 `00 e1 01 fe 1e` でカードの IFSD は 254 バイトと分かり、
+// INT の応答の INF（57 バイト程度）は 1 ブロックに収まる。
+// 応答が R ブロックのとき、交換自体が失敗したとき、応答が短い・
+// PCB が送った N(S) と合わない・番号が 0x2100 でないときはエラーを返す。
+// I ブロックの応答が返ってきた場合（内容の検査で失敗しても）、カードは
+// INT を処理したのでカウンタは進んだままにする。失敗しても、呼び出し側は
+// 警告だけで MULTI2 なしの録画にすればよい（録画そのものは止めない）。
 func (c *Card) GetSystemKey() (SystemKeyInfo, error) {
 	var info SystemKeyInfo
-	resp, err := c.Exchange(intFrame())
+	pcb := c.nextPCB()
+	resp, err := c.Exchange(intFrame(pcb))
 	if err != nil {
+		// カードが INT を処理しなかった可能性がある（R ブロックでの
+		// 却下を含む）。カウンタを送った N(S) に戻す。
+		c.SetNextNS(int(pcb >> 6))
 		return info, fmt.Errorf("INT の交換: %w", err)
+	}
+	if isRBlock(resp) {
+		// カードが I ブロックを却下した。R ブロックの N(R) が、カードの
+		// 期待する次の N(S)。カウンタをそこに合わせる。
+		nr := int((resp[1] >> 4) & 1)
+		c.SetNextNS(nr)
+		return info, fmt.Errorf("INT をカードが R ブロックで却下した（% x、N(R)=%d、エラーコード %d）", resp, nr, resp[1]&0x03)
 	}
 	if len(resp) < 4+57 {
 		return info, fmt.Errorf("INT の応答は 61 バイト以上のはずが %d バイト（% x）", len(resp), resp)
 	}
-	if resp[1] != 0x40 {
-		return info, fmt.Errorf("INT の応答の PCB が 0x40 ではない（%#02x）", resp[1])
+	if resp[1] != pcb {
+		return info, fmt.Errorf("INT の応答の PCB が送った N(S) と合わない（送ったのは %#02x、応答は %#02x）", pcb, resp[1])
 	}
 	if int(resp[2])+4 != len(resp) {
 		return info, fmt.Errorf("INT の応答の LEN（%#02x）と長さ（%d バイト）が合わない", resp[2], len(resp))

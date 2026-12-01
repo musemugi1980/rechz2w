@@ -415,19 +415,48 @@ func TestProcessECMBadLength(t *testing.T) {
 
 func TestINTFrame(t *testing.T) {
 	// APDU は 90 30 00 00 00（5 バイト）。
-	// T=1 ブロックは 00 40 05 <APDU> LRC（9 バイト）。PCB は 0x40（N(S)=1）固定。
-	frame := intFrame()
+	// T=1 ブロックは 00 PCB 05 <APDU> LRC（9 バイト）。
+	// PCB 0x40（N(S)=1）のフレームは、解除ラウンド末尾の 9B バッチと一致する。
+	frame := intFrame(0x40)
 	want := []byte{0x00, 0x40, 0x05, 0x90, 0x30, 0x00, 0x00, 0x00, 0xe5}
 	if !bytes.Equal(frame, want) {
-		t.Fatalf("INT のフレームは % x のはずが % x", want, frame)
+		t.Fatalf("INT のフレーム（N(S)=1）は % x のはずが % x", want, frame)
 	}
 	if !ValidateT1Frame(frame) {
-		t.Fatalf("INT のフレームの LRC が合わない")
+		t.Fatalf("INT のフレーム（N(S)=1）の LRC が合わない")
 	}
 	// 書き込み値（ビット反転）は、mAgicTV 起動時キャプチャの解除ラウンド末尾の
 	// 9B バッチ（00 02 a0 09 0c 00 00 00 a7）と一致する。
 	if got := BitReverseBytes(frame); !bytes.Equal(got, []byte{0x00, 0x02, 0xa0, 0x09, 0x0c, 0x00, 0x00, 0x00, 0xa7}) {
-		t.Fatalf("INT のフレームの書き込み値は 00 02 a0 09 0c 00 00 00 a7 のはずが % x", got)
+		t.Fatalf("INT のフレーム（N(S)=1）の書き込み値は 00 02 a0 09 0c 00 00 00 a7 のはずが % x", got)
+	}
+	// N(S)=0 のフレームは PCB だけが 0x00 になる。
+	frame0 := intFrame(0x00)
+	want0 := []byte{0x00, 0x00, 0x05, 0x90, 0x30, 0x00, 0x00, 0x00, 0xa5}
+	if !bytes.Equal(frame0, want0) {
+		t.Fatalf("INT のフレーム（N(S)=0）は % x のはずが % x", want0, frame0)
+	}
+	if !ValidateT1Frame(frame0) {
+		t.Fatalf("INT のフレーム（N(S)=0）の LRC が合わない")
+	}
+}
+
+func TestIsRBlock(t *testing.T) {
+	// R ブロック：N(R)=0・エラーなし（0x80）、N(R)=1・エラーなし（0x90）、
+	// N(R)=0・エラーコード 2（0x82、2026-12-01 の実機の INT 却下）。
+	for _, pcb := range []byte{0x80, 0x90, 0x81, 0x82, 0x92} {
+		if !isRBlock([]byte{0x00, pcb, 0x00, 0x00}) {
+			t.Fatalf("PCB %#02x は R ブロックのはず", pcb)
+		}
+	}
+	// I ブロック（0x00/0x40、チェイン付き 0x20/0x60）と S ブロック（0xc1）は違う。
+	for _, pcb := range []byte{0x00, 0x40, 0x20, 0x60, 0xc1, 0xe1} {
+		if isRBlock([]byte{0x00, pcb, 0x00, 0x00}) {
+			t.Fatalf("PCB %#02x は R ブロックではないはず", pcb)
+		}
+	}
+	if isRBlock([]byte{0x00}) {
+		t.Fatalf("短すぎるものが R ブロックになってしまった")
 	}
 }
 
@@ -467,7 +496,9 @@ func testINTInf() ([]byte, [32]byte, [8]byte, uint64) {
 func TestGetSystemKey(t *testing.T) {
 	inf, wantSys, wantCBC, wantID := testINTInf()
 	fake := newFakeCard()
-	fake.resp = testINTResponse(0x40, inf)
+	// 送るのは N(S)=0（PCB 0x00）。カード情報の問い合わせ（N(S)=0）と
+	// 解除ラウンドの INT（N(S)=1）のあと、カードは N(S)=0 を待っている。
+	fake.resp = testINTResponse(0x00, inf)
 	fake.respOn = true
 	fake.regs[0x04] = 0x81
 	fake.regs[0x03] = byte(len(fake.resp))
@@ -487,13 +518,35 @@ func TestGetSystemKey(t *testing.T) {
 	if info.CardID != wantID {
 		t.Fatalf("カード番号は %012x のはずが %012x", wantID, info.CardID)
 	}
-	// PCB は 0x40（N(S)=1）固定。
-	if got := BitReverse(fake.sentPCB); got != 0x40 {
-		t.Fatalf("INT の PCB は 0x40 のはずが %#02x", got)
+	// PCB は 0x00（N(S)=0）。
+	if got := BitReverse(fake.sentPCB); got != 0x00 {
+		t.Fatalf("INT の PCB は 0x00 のはずが %#02x", got)
 	}
-	// N(S) のカウンタは進まない。次に送る I ブロックは N(S)=0 のまま。
+	// N(S) のカウンタは進む。次に送る I ブロックは N(S)=1（PCB 0x40）。
+	// CW 交換の最初の ECM は N(S)=1 になる。
+	if got := c.nextPCB(); got != 0x40 {
+		t.Fatalf("GetSystemKey のあとの N(S) は 0x40 のはずが %#02x", got)
+	}
+}
+
+func TestGetSystemKeyRBlock(t *testing.T) {
+	fake := newFakeCard()
+	// 2026-12-01 の実機の INT 却下：R ブロック `00 82 00 82`
+	//（N(R)=0、エラーコード 2「その他のエラー」）。
+	fake.resp = BuildT1Frame(0x00, 0x82, nil)
+	fake.respOn = true
+	fake.regs[0x04] = 0x81
+	fake.regs[0x03] = byte(len(fake.resp))
+	mock := &usbfs.Mock{Handler: fake.handle}
+	c := New(asv5211.New(mock), 0x4a, 0x11)
+	c.Sleep = func(time.Duration) {}
+	if _, err := c.GetSystemKey(); err == nil {
+		t.Fatalf("R ブロックで却下されたのにエラーにならない")
+	}
+	// 却下された INT はカードの期待を動かさない。カウンタは送った
+	// N(S)=0 に戻り、CW 交換の最初の ECM は N(S)=0 になる。
 	if got := c.nextPCB(); got != 0x00 {
-		t.Fatalf("GetSystemKey のあとの N(S) は 0x00 のはずが %#02x", got)
+		t.Fatalf("R ブロック却下のあとの N(S) は 0x00 のはずが %#02x", got)
 	}
 }
 
@@ -502,7 +555,7 @@ func TestGetSystemKeyBadCode(t *testing.T) {
 	inf[4] = 0x21
 	inf[5] = 0x01 // 0x2100 ではない。
 	fake := newFakeCard()
-	fake.resp = testINTResponse(0x40, inf)
+	fake.resp = testINTResponse(0x00, inf)
 	fake.respOn = true
 	fake.regs[0x04] = 0x81
 	fake.regs[0x03] = byte(len(fake.resp))
@@ -517,7 +570,7 @@ func TestGetSystemKeyBadCode(t *testing.T) {
 func TestGetSystemKeyShort(t *testing.T) {
 	fake := newFakeCard()
 	// INF が 57 バイトに満たない短い応答。
-	fake.resp = BuildT1Frame(0x00, 0x40, make([]byte, 30))
+	fake.resp = BuildT1Frame(0x00, 0x00, make([]byte, 30))
 	fake.respOn = true
 	fake.regs[0x04] = 0x81
 	fake.regs[0x03] = byte(len(fake.resp))
@@ -532,8 +585,8 @@ func TestGetSystemKeyShort(t *testing.T) {
 func TestGetSystemKeyBadPCB(t *testing.T) {
 	inf, _, _, _ := testINTInf()
 	fake := newFakeCard()
-	// 送るのは N(S)=1（PCB 0x40）なのに、応答の PCB が 0x00。
-	fake.resp = testINTResponse(0x00, inf)
+	// 送るのは N(S)=0（PCB 0x00）なのに、応答の PCB が 0x40。
+	fake.resp = testINTResponse(0x40, inf)
 	fake.respOn = true
 	fake.regs[0x04] = 0x81
 	fake.regs[0x03] = byte(len(fake.resp))
