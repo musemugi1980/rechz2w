@@ -34,14 +34,14 @@ const usage = `rechz2w — GV-MVP/HZ2W の地上波の録画を試す開発用�
 使い方:
   rechz2w probe   [--firmware FILE] [--tuner 0|1] [--warm] [--device PATH]
   rechz2w tune    --channel N | --freq-mhz F [--firmware FILE] [--tuner 0|1] [--warm] [--device PATH] [--skip-demod-init] [--lock-timeout SEC]
-  rechz2w record  --channel N | --freq-mhz F --out FILE [--firmware FILE] [--tuner 0|1] [--warm] [--device PATH] [--seed a|b|c|calc] [--duration SEC] [--reg05 HEX] [--no-des] [--skip-demod-init]
+  rechz2w record  --channel N | --freq-mhz F --out FILE [--firmware FILE] [--tuner 0|1] [--warm] [--device PATH] [--seed a|b|c|calc] [--duration SEC] [--reg05 HEX] [--no-des] [--skip-demod-init] [--no-card-init]
   rechz2w card    [--firmware FILE] [--tuner 0|1] [--warm] [--device PATH]
   rechz2w seed    [--input2 HEX] [--tgt39 HEX|auto] [--row all|table1:1|table1:63|table2:1|table2:63] [--firmware FILE] [--tuner 0|1] [--warm] [--device PATH]
 
 コマンド:
   probe   ファームウェア送信→基板の起動→基板情報→カード検出・ATR を表示する。
   tune    選局→ロック待ち→C/N を表示する。
-  record  初期化→解除→選局・ロック→フィルタ経路→指定秒数受信→TS ファイルへ書き出す。
+  record  初期化→カード電源投入→解除→選局・ロック→フィルタ経路→指定秒数受信→TS ファイルへ書き出す。
           ストリーム開始は実機未検証の実験的機能。
   card    カード情報の問い合わせと ATR を表示する。
   seed    解除シードをホスト側で計算して表示する（デバイスは --tgt39 auto のときだけ使う）。
@@ -326,6 +326,7 @@ func runRecord(args []string) error {
 	reg05 := fs.String("reg05", "a0", "レジスタ 0x05 に書く値（16 進数、既定 a0。80・20 も選べる）")
 	noDES := fs.Bool("no-des", false, "DES の復号をしない（生のまま出す）")
 	skipDemodInit := fs.Bool("skip-demod-init", false, "復調器初期化表を送らない（HZ2W への適用は未検証のため）")
+	noCardInit := fs.Bool("no-card-init", false, "カードの電源投入（ATR）をしない（以前の挙動。カードの電源投入が失敗するときの回避用）")
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -360,12 +361,34 @@ func runRecord(args []string) error {
 		return err
 	}
 	defer b.Close()
-	// ベンダーの順序（mAgicTV キャプチャ）：復調器の初期化（125s より前）→
-	// 解除ラウンド（125s）→選局・ロック（174s）→フィルタ経路（174.939s）。
+	// ベンダーの順序（mAgicTV キャプチャ）：カードの電源投入（122s ごろ）→
+	// 復調器の初期化（125s より前）→解除ラウンド（125s）→選局・ロック（174s）→
+	// フィルタ経路（174.939s）。
 	// 以前の選局→解除の順では、ロックは取れても TS が 0 パケットだった。
 	fe, err := initFrontend(b, *skipDemodInit)
 	if err != nil {
 		return err
+	}
+	// カードの電源投入（ATR）。ベンダーはいつもカードの初期化（ATR・IFS 要求・
+	// カード情報）を解除ラウンドより前に行う。record はこれまでカードのリセット
+	// と版確認だけしかしておらず、T=1 のセッションが始まっていなかった。
+	// ASIE5606 のストリーム変換は、カードのセッションが始まってからでないと
+	// TS を出さない可能性がある。
+	// 選んだチューナーのカードだけ電源を入れる（録画する TS はその系統のもの）。
+	// もう一方のカードはリセットだけのまま。両方のカードの電源投入が要るか
+	// どうかは、選んだ系統だけでパケットが流れるかどうかを見て決める。
+	// なお PowerOn は ATR までで、IFS 要求・カード情報の問い合わせはしない
+	// （card サブコマンドがそれをする）。それでもパケットが流れなければ、
+	// IFS 要求も record に入れるのが次の候補。
+	// --no-card-init なら電源投入をせず、以前の挙動（リセットと版確認だけ）にする。
+	if !*noCardInit {
+		c := card.New(b.Bridge(), b.Tuner().CardAddr(), b.Tuner().ResetMask())
+		c.Log = os.Stderr
+		atr, err := c.PowerOn()
+		if err != nil {
+			return fmt.Errorf("カードの電源投入: %w", err)
+		}
+		fmt.Printf("ATR: % x\n", atr)
 	}
 	starter := stream.NewStarter(b.Bridge(), b.Tuner().CardAddr())
 	starter.Channel = uint8(b.Tuner().Channel())
