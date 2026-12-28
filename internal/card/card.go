@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/musemugi1980/reccommon/bcas"
 	"rechz2w/internal/asv5211"
 )
 
@@ -565,11 +566,12 @@ func (c *Card) GetSystemKey() (SystemKeyInfo, error) {
 		return info, fmt.Errorf("INT の応答の LEN（%#02x）と長さ（%d バイト）が合わない", resp[2], len(resp))
 	}
 	inf := resp[3 : 3+int(resp[2])] // INF は 57 バイト以上。
-	if inf[4] != 0x21 || inf[5] != 0x00 {
-		return info, fmt.Errorf("INT の応答の番号が 0x2100 ではない（%02x %02x）", inf[4], inf[5])
+	init, err := bcas.ParseINT(inf)
+	if err != nil {
+		return info, err
 	}
-	copy(info.SystemKey[:], inf[16:48])
-	copy(info.InitCBC[:], inf[48:56])
+	info.SystemKey = init.SystemKey
+	info.InitCBC = init.CBCInit
 	info.CardID = uint64(inf[8])<<40 | uint64(inf[9])<<32 | uint64(inf[10])<<24 |
 		uint64(inf[11])<<16 | uint64(inf[12])<<8 | uint64(inf[13])
 	return info, nil
