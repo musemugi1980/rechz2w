@@ -39,8 +39,8 @@ go test ./...
 
 ```text
 rechz2w probe   [共通]
-rechz2w tune    --channel N | --freq-mhz F [共通] [--skip-demod-init] [--lock-timeout SEC]
-rechz2w record  --channel N | --freq-mhz F --out FILE [共通] [--seed a|b|c|calc] [--duration SEC] [--reg05 HEX] [--no-des] [--skip-demod-init] [--no-card-init] [--bulk-ep 81|82]
+rechz2w tune    --channel N | --freq-mhz F | --freq-khz K [共通] [--skip-demod-init] [--lock-timeout SEC]
+rechz2w record  --channel N | --freq-mhz F | --freq-khz K [共通] [--out FILE] [--seed a|b|c|calc] [--duration SEC] [--reg05 HEX] [--no-des] [--skip-demod-init] [--no-card-init] [--bulk-ep 81|82]
 rechz2w card    [共通]
 rechz2w seed    [--input2 HEX] [--tgt39 HEX|auto] [--row all|table1:1|table1:63|table2:1|table2:63] [共通]
 
@@ -81,10 +81,10 @@ warm の機器がすでにつながっている場合は、`--warm` でファー
 ### tune
 
 ```
-rechz2w tune --channel N | --freq-mhz F [--skip-demod-init] [--lock-timeout SEC]
+rechz2w tune --channel N | --freq-mhz F | --freq-khz K [--skip-demod-init] [--lock-timeout SEC]
 ```
 
-- `--channel` は UHF の物理チャンネル（13〜62）。`--freq-mhz` は中心周波数（MHz）。
+- `--channel` は UHF の物理チャンネル（13〜62）。`--freq-mhz` は中心周波数（MHz）、`--freq-khz` は中心周波数（kHz）。どれか一つだけ指定する。
 - `--skip-demod-init` は復調器初期化表を送りません。
 - チューナー 1 の選局は、0x30 の復調器を先に初期化します（0x34 は 0x30 の初期化で
   作られる共有状態に依存するため。ベンダーの順序 0x30→0x34 と同じ）。
@@ -93,7 +93,7 @@ rechz2w tune --channel N | --freq-mhz F [--skip-demod-init] [--lock-timeout SEC]
 ### record
 
 ```
-rechz2w record --channel N | --freq-mhz F --out FILE [--seed a|b|c|calc] [--duration SEC] [--reg05 HEX] [--no-des] [--skip-demod-init] [--no-card-init] [--bulk-ep 81|82]
+rechz2w record --channel N | --freq-mhz F | --freq-khz K [--out FILE] [--seed a|b|c|calc] [--duration SEC] [--reg05 HEX] [--no-des] [--skip-demod-init] [--no-card-init] [--bulk-ep 81|82]
 ```
 
 - `--seed b`（シード全部 0）が動く組み合わせです。`--seed a`（coax）、`--seed c`
@@ -108,6 +108,7 @@ rechz2w record --channel N | --freq-mhz F --out FILE [--seed a|b|c|calc] [--dura
   チューナー 1 にはカードが無いので、チューナー 1 の録画にはこれが要ります。
 - `--bulk-ep` は TS を受けるバルク IN エンドポイント（16 進数、81・82 のみ。
   既定はチューナーの BulkEndpoint()＝0x81 + チューナー番号）。
+- `--out` は TS の書き出し先（既定 "-" = 標準出力。進捗表示は stderr へ出す）。
 - `--duration` は受信する秒数（既定 10）。受信の窓は、ロック待ちのあとから数えます。
 - 出力は TS の 188 バイトパケットです。復号は 2 層あります。USB 転送の DES は
   `--seed b` で外し（`StreamCipher`）、放送のスクランブル（ARIB STD-B25、MULTI2）は、
