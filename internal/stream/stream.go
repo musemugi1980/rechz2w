@@ -30,7 +30,7 @@ import (
 	"rechz2w/internal/asv5211"
 	"rechz2w/internal/seed"
 	"rechz2w/internal/tenbyte"
-	"rechz2w/internal/usbfs"
+	"github.com/musemugi1980/reccommon/usbfs"
 )
 
 // 既知のシード。16 バイト。

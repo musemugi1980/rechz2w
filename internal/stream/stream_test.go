@@ -13,7 +13,7 @@ import (
 	"rechz2w/internal/asv5211"
 	"rechz2w/internal/frontend"
 	"rechz2w/internal/seed"
-	"rechz2w/internal/usbfs"
+	"github.com/musemugi1980/reccommon/usbdev"
 )
 
 func TestCipherRoundTrip(t *testing.T) {
@@ -122,7 +122,7 @@ func unguardStream(index uint16, nonce []byte) byte {
 
 // guardedPairs は、addr へのガード付き書き込み（0x1c）を
 // (reg, value) の列に直す。
-func guardedPairs(t *testing.T, calls []usbfs.ControlCall, addr byte, nonce []byte) [][2]byte {
+func guardedPairs(t *testing.T, calls []usbdev.ControlCall, addr byte, nonce []byte) [][2]byte {
 	t.Helper()
 	var out [][2]byte
 	for _, c := range calls {
@@ -139,7 +139,7 @@ func guardedPairs(t *testing.T, calls []usbfs.ControlCall, addr byte, nonce []by
 }
 
 // findCall は、条件に合う最初の呼び出しの位置を返す。無ければ -1。
-func findCall(calls []usbfs.ControlCall, pred func(usbfs.ControlCall) bool) int {
+func findCall(calls []usbdev.ControlCall, pred func(usbdev.ControlCall) bool) int {
 	for i, c := range calls {
 		if pred(c) {
 			return i
@@ -151,7 +151,7 @@ func findCall(calls []usbfs.ControlCall, pred func(usbfs.ControlCall) bool) int 
 // i2cWrites は、0x0d/0x0e の呼び出しから、I2CWrite ごとのバイト列と
 // 0x0e の送りの呼び出し位置を取り出す
 // （frontend_test.go の tuneWrites と同じ考え方）。
-func i2cWrites(t *testing.T, calls []usbfs.ControlCall) ([][]byte, []int) {
+func i2cWrites(t *testing.T, calls []usbdev.ControlCall) ([][]byte, []int) {
 	t.Helper()
 	var writes [][]byte
 	var pos []int
@@ -191,7 +191,7 @@ func TestStartSequence(t *testing.T) {
 	for i := range nonce {
 		nonce[i] = byte(i)
 	}
-	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+	mock := &usbdev.Mock{Handler: func(c usbdev.ControlCall) ([]byte, error) {
 		if c.Request == asv5211.ReqNonce {
 			return append([]byte(nil), nonce...), nil
 		}
@@ -247,16 +247,16 @@ func TestStartSequence(t *testing.T) {
 		}
 	}
 	// レジスタ 0x05=0xa0（0x03）は、シードのあと・フィルタ経路の前にあること。
-	i05 := findCall(calls, func(c usbfs.ControlCall) bool {
+	i05 := findCall(calls, func(c usbdev.ControlCall) bool {
 		return c.Request == asv5211.ReqRegWrite && c.Value == 0x054a && c.Index == 0x00a0
 	})
 	if i05 < 0 {
 		t.Fatalf("レジスタ 0x05=0xa0 の書き込みがない")
 	}
-	iSeedLast := findCall(calls, func(c usbfs.ControlCall) bool {
+	iSeedLast := findCall(calls, func(c usbdev.ControlCall) bool {
 		return c.Request == asv5211.ReqGuardedWrite && byte(c.Value>>8) == 0x1f
 	})
-	iFilter := findCall(calls, func(c usbfs.ControlCall) bool {
+	iFilter := findCall(calls, func(c usbdev.ControlCall) bool {
 		return c.Request == asv5211.ReqFilterRead
 	})
 	if !(iSeedLast < i05 && i05 < iFilter) {
@@ -282,10 +282,10 @@ func TestStartSequence(t *testing.T) {
 	}
 	// フィルタ経路の順序：0x04（66B 読み、wValue=0x0080）→ 0x09（wValue=0x0101）
 	// → 0x05×3（wValue=0x00bf/0x1fc1/0x1fc3、wIndex=0x000f/0x00ff/0x00ff）。
-	i04 := findCall(calls, func(c usbfs.ControlCall) bool {
+	i04 := findCall(calls, func(c usbdev.ControlCall) bool {
 		return c.Request == asv5211.ReqFilterRead && c.Value == 0x0080 && len(c.Data) == 66
 	})
-	i09 := findCall(calls, func(c usbfs.ControlCall) bool {
+	i09 := findCall(calls, func(c usbdev.ControlCall) bool {
 		return c.Request == asv5211.ReqFilterReset && c.Value == 0x0101
 	})
 	if i04 < 0 {
@@ -478,7 +478,7 @@ func packetOf(fill byte) []byte {
 // 選局は解除のあと・フィルタ経路の前に呼ばれていれば、
 // ガード付きは 54 回×試行回数、0x04 は試行回数-1 回になっているはず
 // （1 試行の Unlock はガード付き 54 回、フィルタ経路は 0x04 を 1 回）。
-func recordingTune(mock *usbfs.Mock) (func() error, *[][2]int) {
+func recordingTune(mock *usbdev.Mock) (func() error, *[][2]int) {
 	checks := new([][2]int)
 	return func() error {
 		g, f := 0, 0
@@ -501,7 +501,7 @@ func recordingTune(mock *usbfs.Mock) (func() error, *[][2]int) {
 // ガード付きは 54 回×試行回数、0x04 は試行回数、0x06 は試行回数に
 // なっているはず（1 試行の Unlock はガード付き 54 回、フィルタ経路は 0x04 を
 // 1 回、フィルタ経路の直後に 0x06 を 1 回送る）。
-func recordingWaitLock(mock *usbfs.Mock) (func() error, *[][3]int) {
+func recordingWaitLock(mock *usbdev.Mock) (func() error, *[][3]int) {
 	checks := new([][3]int)
 	return func() error {
 		g, f, s := 0, 0, 0
@@ -523,7 +523,7 @@ func recordingWaitLock(mock *usbfs.Mock) (func() error, *[][3]int) {
 
 func TestTrySeeds(t *testing.T) {
 	// 0x1a の nonce は固定の値を返す。
-	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+	mock := &usbdev.Mock{Handler: func(c usbdev.ControlCall) ([]byte, error) {
 		if c.Request == asv5211.ReqNonce {
 			out := make([]byte, 16)
 			for i := range out {
@@ -647,7 +647,7 @@ func TestTrySeeds(t *testing.T) {
 }
 
 func TestTrySeedsAllZero(t *testing.T) {
-	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+	mock := &usbdev.Mock{Handler: func(c usbdev.ControlCall) ([]byte, error) {
 		if c.Request == asv5211.ReqNonce {
 			out := make([]byte, 16)
 			for i := range out {
@@ -780,7 +780,7 @@ func TestCaptureStream(t *testing.T) {
 
 func TestTrySeedsStats(t *testing.T) {
 	// 0x1a の nonce は固定の値を返す。
-	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+	mock := &usbdev.Mock{Handler: func(c usbdev.ControlCall) ([]byte, error) {
 		if c.Request == asv5211.ReqNonce {
 			out := make([]byte, 16)
 			for i := range out {
@@ -844,7 +844,7 @@ func TestObserveCommandBlock(t *testing.T) {
 	for i := range nonce {
 		nonce[i] = byte(i)
 	}
-	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+	mock := &usbdev.Mock{Handler: func(c usbdev.ControlCall) ([]byte, error) {
 		if c.Request == asv5211.ReqNonce {
 			return append([]byte(nil), nonce...), nil
 		}
@@ -910,7 +910,7 @@ func TestUnlockBothCards(t *testing.T) {
 	for i := range nonce {
 		nonce[i] = byte(i)
 	}
-	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+	mock := &usbdev.Mock{Handler: func(c usbdev.ControlCall) ([]byte, error) {
 		if c.Request == asv5211.ReqNonce {
 			return append([]byte(nil), nonce...), nil
 		}
@@ -977,10 +977,10 @@ func TestUnlockBothCards(t *testing.T) {
 	if !(i4aSeedLast > 0 && i4aSeedLast < i4cSeedFirst && i4cSeedFirst < iFinal) {
 		t.Fatalf("解除ラウンドの系統の順序が違う（0x4a シード末尾 %d、0x4c シード先頭 %d、末尾 9B %d）", i4aSeedLast, i4cSeedFirst, iFinal)
 	}
-	i05a := findCall(calls, func(c usbfs.ControlCall) bool {
+	i05a := findCall(calls, func(c usbdev.ControlCall) bool {
 		return c.Request == asv5211.ReqRegWrite && c.Value == 0x054a && c.Index == 0x00a0
 	})
-	i05c := findCall(calls, func(c usbfs.ControlCall) bool {
+	i05c := findCall(calls, func(c usbdev.ControlCall) bool {
 		return c.Request == asv5211.ReqRegWrite && c.Value == 0x054c && c.Index == 0x00a0
 	})
 	i4cSeedLast := guardedIdx(0x4c, 0x1f, 0xff, -1)
@@ -1042,7 +1042,7 @@ func TestRecordOrder(t *testing.T) {
 	// 0x80=0x00、0xb0=0xa9（ロック）を返す。
 	// チューナー直接 I2C の確認 [0xc0, 0x00] の読み出しは 0 を返す。
 	var lastReg byte = 0xff
-	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+	mock := &usbdev.Mock{Handler: func(c usbdev.ControlCall) ([]byte, error) {
 		if c.Request == asv5211.ReqNonce {
 			return append([]byte(nil), nonce...), nil
 		}
@@ -1124,7 +1124,7 @@ func TestRecordOrder(t *testing.T) {
 	}
 	// 最初のシード書き込み（0x4a、reg 0x10）と、最後のガード付き書き込み
 	// （解除ラウンドの末尾の 9B）の位置。
-	iSeedFirst := findCall(calls, func(c usbfs.ControlCall) bool {
+	iSeedFirst := findCall(calls, func(c usbdev.ControlCall) bool {
 		return c.Request == asv5211.ReqGuardedWrite && byte(c.Value) == 0x4a && byte(c.Value>>8) == 0x10
 	})
 	iGuardLast := -1
@@ -1193,7 +1193,7 @@ func TestRecordOrderStreamFirst(t *testing.T) {
 	// 0x80=0x00、0xb0=0xa9（ロック）を返す。
 	// チューナー直接 I2C の確認 [0xc0, 0x00] の読み出しは 0 を返す。
 	var lastReg byte = 0xff
-	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+	mock := &usbdev.Mock{Handler: func(c usbdev.ControlCall) ([]byte, error) {
 		if c.Request == asv5211.ReqNonce {
 			return append([]byte(nil), nonce...), nil
 		}
@@ -1257,7 +1257,7 @@ func TestRecordOrderStreamFirst(t *testing.T) {
 	// フィルタ表の読み出し（0x04）は、受信の開始よりあとであること。
 	// startAt は受信の開始時点の呼び出し数なので、それより前の
 	// 位置（インデックス < startAt）にフィルタの読み出しがあってはならない。
-	iFilter := findCall(mock.Calls, func(c usbfs.ControlCall) bool {
+	iFilter := findCall(mock.Calls, func(c usbdev.ControlCall) bool {
 		return c.Request == asv5211.ReqFilterRead
 	})
 	if iFilter < 0 {

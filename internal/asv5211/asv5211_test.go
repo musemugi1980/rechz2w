@@ -6,7 +6,7 @@ import (
 	"encoding/hex"
 	"testing"
 
-	"rechz2w/internal/usbfs"
+	"github.com/musemugi1980/reccommon/usbdev"
 )
 
 // unguard はガード付き書き込みの答えを戻す（coax の card_test.go と同じ考え方）。
@@ -21,8 +21,8 @@ func TestGuardedWriteArrivesAsWritten(t *testing.T) {
 	for i := range nonce {
 		nonce[i] = byte(0x11 + i)
 	}
-	var seen []usbfs.ControlCall
-	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+	var seen []usbdev.ControlCall
+	mock := &usbdev.Mock{Handler: func(c usbdev.ControlCall) ([]byte, error) {
 		seen = append(seen, c)
 		if c.Request == ReqNonce {
 			return append([]byte(nil), nonce...), nil
@@ -133,10 +133,10 @@ func TestFirmwareDigest(t *testing.T) {
 
 func TestUploadFirmwareSegments(t *testing.T) {
 	img := make([]byte, 0x4000)
-	var calls []usbfs.ControlCall
+	var calls []usbdev.ControlCall
 	// Mock.Control は Handler の答えを data に写してその長さを返すので、
 	// Handler は data と同じ長さの答えを返す（＝書けたことにする）。
-	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+	mock := &usbdev.Mock{Handler: func(c usbdev.ControlCall) ([]byte, error) {
 		calls = append(calls, c)
 		return make([]byte, len(c.Data)), nil
 	}}
@@ -173,7 +173,7 @@ func TestUploadFirmwareSegments(t *testing.T) {
 
 func TestRegWriteLength(t *testing.T) {
 	// RegWrite は wLength 2（答えは状態＋反響の 2 バイト）で送る。
-	mock := &usbfs.Mock{}
+	mock := &usbdev.Mock{}
 	b := New(mock)
 	if err := b.RegWrite(0x4a, 0x05, 0xa0); err != nil {
 		t.Fatalf("RegWrite: %v", err)
@@ -189,7 +189,7 @@ func TestRegWriteLength(t *testing.T) {
 
 func TestFilterTableRead(t *testing.T) {
 	// 要求 0x04 は wLength 66（状態＋65 バイトの表）で送る。
-	mock := &usbfs.Mock{}
+	mock := &usbdev.Mock{}
 	b := New(mock)
 	table, err := b.FilterTableRead(1)
 	if err != nil {
@@ -209,7 +209,7 @@ func TestFilterTableRead(t *testing.T) {
 
 func TestFilterWriteIndexed(t *testing.T) {
 	// 要求 0x05 は wLength 3（状態＋2 バイトの反響）で送る。
-	mock := &usbfs.Mock{}
+	mock := &usbdev.Mock{}
 	b := New(mock)
 	resp, err := b.FilterWriteIndexed(0x41, 0x1f, 0x00ff)
 	if err != nil {
@@ -244,7 +244,7 @@ func TestBlockWrite(t *testing.T) {
 	for i := range nonce {
 		nonce[i] = byte(i)
 	}
-	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+	mock := &usbdev.Mock{Handler: func(c usbdev.ControlCall) ([]byte, error) {
 		if c.Request == ReqNonce {
 			return append([]byte(nil), nonce...), nil
 		}
@@ -294,7 +294,7 @@ func TestReadResponse(t *testing.T) {
 	for i := range resp {
 		resp[i] = byte(0x10 + i)
 	}
-	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+	mock := &usbdev.Mock{Handler: func(c usbdev.ControlCall) ([]byte, error) {
 		if c.Request == ReqNonce {
 			return append([]byte(nil), nonce...), nil
 		}
@@ -328,7 +328,7 @@ func TestReadResponse(t *testing.T) {
 		t.Fatalf("応答は % x のはずが % x", resp, got)
 	}
 	// 応答が期待より短ければエラー。
-	mock2 := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+	mock2 := &usbdev.Mock{Handler: func(c usbdev.ControlCall) ([]byte, error) {
 		if c.Request == ReqNonce {
 			return append([]byte(nil), nonce...), nil
 		}

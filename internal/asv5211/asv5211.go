@@ -67,7 +67,7 @@ const requestTypeOut = 0x40
 // Timeout は制御転送の待ち時間（ms）。
 const Timeout = 1000
 
-// Transport は制御転送を送る先（usbfs.Device。試験では usbfs.Mock）。
+// Transport は制御転送を送る先（usbfs.Device。試験では usbdev.Mock）。
 type Transport interface {
 	Control(requestType, request byte, value, index uint16, data []byte, timeoutMS uint32) (int, error)
 }

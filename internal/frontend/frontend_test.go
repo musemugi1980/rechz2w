@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"rechz2w/internal/asv5211"
-	"rechz2w/internal/usbfs"
+	"github.com/musemugi1980/reccommon/usbdev"
 )
 
 func TestFrequencyCode(t *testing.T) {
@@ -60,7 +60,7 @@ func TestCNRFromRaw(t *testing.T) {
 
 // tuneWrites は、Tune のあとの 0x0d/0x0e の呼び出しから、
 // I2CWrite ごとのバイト列を取り出す。
-func tuneWrites(t *testing.T, calls []usbfs.ControlCall) [][]byte {
+func tuneWrites(t *testing.T, calls []usbdev.ControlCall) [][]byte {
 	t.Helper()
 	var writes [][]byte
 	var cur []byte
@@ -93,7 +93,7 @@ func tuneWrites(t *testing.T, calls []usbfs.ControlCall) [][]byte {
 }
 
 func TestTuneSteps(t *testing.T) {
-	mock := &usbfs.Mock{}
+	mock := &usbdev.Mock{}
 	f := New(asv5211.New(mock), 0x30)
 	f.Sleep = func(time.Duration) {}
 	if err := f.Tune(557142857); err != nil {
@@ -155,7 +155,7 @@ func TestTuneSteps(t *testing.T) {
 // 2d 14 ff cd 58 b0 e8 6d になる（キャプチャの実測値）。
 func TestTuneSendsTenByteWrite(t *testing.T) {
 	probe := []byte{0xc7, 0x7b, 0x31, 0x0d}
-	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+	mock := &usbdev.Mock{Handler: func(c usbdev.ControlCall) ([]byte, error) {
 		out := make([]byte, len(c.Data))
 		if len(out) > 0 {
 			out[0] = 1
@@ -188,9 +188,9 @@ func TestTuneSendsTenByteWrite(t *testing.T) {
 
 // mockDemodRead は、復調器のレジスタ読み出しに決まった値を返す Mock。
 // [0x30, reg] の書き込みのあとの 0x19 の読み出しで、reg に応じた値を返す。
-func mockDemodRead(values map[byte][]byte) *usbfs.Mock {
+func mockDemodRead(values map[byte][]byte) *usbdev.Mock {
 	var lastReg byte
-	return &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+	return &usbdev.Mock{Handler: func(c usbdev.ControlCall) ([]byte, error) {
 		if c.Request == asv5211.ReqI2CFill && len(c.Data)-1 == 2 {
 			// [addr, reg] の 2 バイトの溜め送り。p[0] = wValue>>8、p[1] = wIndex の下位。
 			if byte(c.Value>>8) == 0x30 {
@@ -214,7 +214,7 @@ func mockDemodRead(values map[byte][]byte) *usbfs.Mock {
 // 選局の直前（電源 on の直後）に復調器初期化表をもう一度実行することと、
 // 0x30 のときはしないことを確かめる。
 func TestTuneReinitializesDemod34(t *testing.T) {
-	mock := &usbfs.Mock{}
+	mock := &usbdev.Mock{}
 	f := New(asv5211.New(mock), 0x34)
 	f.Sleep = func(time.Duration) {}
 	if err := f.Tune(557142857); err != nil {
@@ -249,7 +249,7 @@ func TestTuneReinitializesDemod34(t *testing.T) {
 		t.Fatalf("再初期化は電源 on（書き込み %d）の直後（%d）のはずが %d", powerOn, powerOn+1, reinit)
 	}
 	// 0x30 は再初期化しない。
-	mock30 := &usbfs.Mock{}
+	mock30 := &usbdev.Mock{}
 	f30 := New(asv5211.New(mock30), 0x30)
 	f30.Sleep = func(time.Duration) {}
 	if err := f30.Tune(557142857); err != nil {
@@ -359,7 +359,7 @@ func TestInitFinal1C(t *testing.T) {
 		{0x30, 0x2a, 51, 50},
 		{0x34, 0x3a, 77, 76},
 	} {
-		mock := &usbfs.Mock{}
+		mock := &usbdev.Mock{}
 		f := New(asv5211.New(mock), tc.demod)
 		f.Sleep = func(time.Duration) {}
 		if err := f.Init(); err != nil {
@@ -397,7 +397,7 @@ func TestInitFinal1C(t *testing.T) {
 // （0x80=0xaf、0xb0=0xa0 のまま）。
 // 再実行するのは復調器の表だけで、チューナーの表は 1 回だけ。
 func TestInitReinitializesDemod34(t *testing.T) {
-	mock := &usbfs.Mock{}
+	mock := &usbdev.Mock{}
 	f := New(asv5211.New(mock), 0x34)
 	f.Sleep = func(time.Duration) {}
 	if err := f.Init(); err != nil {
@@ -422,7 +422,7 @@ func TestInitReinitializesDemod34(t *testing.T) {
 		t.Fatalf("0x34 のチューナー表 [0x2c, 0x34] は 1 回のはずが %d 回", got)
 	}
 	// 0x30 は再実行しない：初期化表の先頭行は 1 回だけ。
-	mock30 := &usbfs.Mock{}
+	mock30 := &usbdev.Mock{}
 	f30 := New(asv5211.New(mock30), 0x30)
 	f30.Sleep = func(time.Duration) {}
 	if err := f30.Init(); err != nil {

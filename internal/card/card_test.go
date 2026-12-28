@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"rechz2w/internal/asv5211"
-	"rechz2w/internal/usbfs"
+	"github.com/musemugi1980/reccommon/usbdev"
 )
 
 func TestBitReverse(t *testing.T) {
@@ -93,7 +93,7 @@ func (f *fakeCard) unguardValue(index uint16) byte {
 	return e ^ guard[r&0x0f] ^ f.nonce[r>>4]
 }
 
-func (f *fakeCard) handle(c usbfs.ControlCall) ([]byte, error) {
+func (f *fakeCard) handle(c usbdev.ControlCall) ([]byte, error) {
 	switch c.Request {
 	case asv5211.ReqNonce:
 		return append([]byte(nil), f.nonce...), nil
@@ -157,7 +157,7 @@ func (f *fakeCard) handle(c usbfs.ControlCall) ([]byte, error) {
 
 func TestPowerOn(t *testing.T) {
 	fake := newFakeCard()
-	mock := &usbfs.Mock{Handler: fake.handle}
+	mock := &usbdev.Mock{Handler: fake.handle}
 	c := New(asv5211.New(mock), 0x4a, 0x11)
 	c.Sleep = func(time.Duration) {}
 	atr, err := c.PowerOn()
@@ -177,7 +177,7 @@ func TestPowerOn(t *testing.T) {
 	// フィルタ設定（0x04 読み・0x05×3・0x0a）が、リセットのあと・0x05=0xa0 の前に
 	// あること。チューナー0（0x4a）の値。
 	calls := mock.Calls
-	find := func(pred func(usbfs.ControlCall) bool) int {
+	find := func(pred func(usbdev.ControlCall) bool) int {
 		for i, c := range calls {
 			if pred(c) {
 				return i
@@ -185,11 +185,11 @@ func TestPowerOn(t *testing.T) {
 		}
 		return -1
 	}
-	iReset := find(func(c usbfs.ControlCall) bool { return c.Request == asv5211.ReqReq23 && c.Value == 0x004a })
-	iFilterRead := find(func(c usbfs.ControlCall) bool {
+	iReset := find(func(c usbdev.ControlCall) bool { return c.Request == asv5211.ReqReq23 && c.Value == 0x004a })
+	iFilterRead := find(func(c usbdev.ControlCall) bool {
 		return c.Request == asv5211.ReqFilterRead && c.Value == 0x0040 && len(c.Data) == 2
 	})
-	iReg05 := find(func(c usbfs.ControlCall) bool {
+	iReg05 := find(func(c usbdev.ControlCall) bool {
 		return c.Request == asv5211.ReqRegWrite && c.Value == 0x054a && c.Index == 0x00a0
 	})
 	if iReset < 0 {
@@ -227,7 +227,7 @@ func TestPowerOn(t *testing.T) {
 		}
 		pos = k
 	}
-	iHighSpeed := find(func(c usbfs.ControlCall) bool {
+	iHighSpeed := find(func(c usbdev.ControlCall) bool {
 		return c.Request == asv5211.ReqHighSpeed && len(c.Data) == 1
 	})
 	if iHighSpeed < 0 || iHighSpeed < pos || iHighSpeed > iReg05 {
@@ -242,7 +242,7 @@ func TestExchange(t *testing.T) {
 	// PowerOn のあとの状態にする。
 	fake.regs[0x04] = 0x81
 	fake.regs[0x03] = byte(len(fake.resp))
-	mock := &usbfs.Mock{Handler: fake.handle}
+	mock := &usbdev.Mock{Handler: fake.handle}
 	c := New(asv5211.New(mock), 0x4a, 0x11)
 	c.Sleep = func(time.Duration) {}
 	resp, err := c.Exchange(BuildT1Frame(0x00, 0xc1, []byte{0xfe}))
@@ -324,7 +324,7 @@ func TestProcessECM(t *testing.T) {
 	fake.respOn = true
 	fake.regs[0x04] = 0x81
 	fake.regs[0x03] = byte(len(fake.resp))
-	mock := &usbfs.Mock{Handler: fake.handle}
+	mock := &usbdev.Mock{Handler: fake.handle}
 	c := New(asv5211.New(mock), 0x4a, 0x11)
 	c.Sleep = func(time.Duration) {}
 	// 1 回目：N(S)=0（PCB 0x00）。
@@ -366,7 +366,7 @@ func TestProcessECMBadSW(t *testing.T) {
 	fake.respOn = true
 	fake.regs[0x04] = 0x81
 	fake.regs[0x03] = byte(len(fake.resp))
-	mock := &usbfs.Mock{Handler: fake.handle}
+	mock := &usbdev.Mock{Handler: fake.handle}
 	c := New(asv5211.New(mock), 0x4a, 0x11)
 	c.Sleep = func(time.Duration) {}
 	if _, err := c.ProcessECM(testECM); err == nil {
@@ -383,7 +383,7 @@ func TestProcessECMBadPCB(t *testing.T) {
 	fake.respOn = true
 	fake.regs[0x04] = 0x81
 	fake.regs[0x03] = byte(len(fake.resp))
-	mock := &usbfs.Mock{Handler: fake.handle}
+	mock := &usbdev.Mock{Handler: fake.handle}
 	c := New(asv5211.New(mock), 0x4a, 0x11)
 	c.Sleep = func(time.Duration) {}
 	if _, err := c.ProcessECM(testECM); err == nil {
@@ -398,7 +398,7 @@ func TestProcessECMShortResponse(t *testing.T) {
 	fake.respOn = true
 	fake.regs[0x04] = 0x81
 	fake.regs[0x03] = byte(len(fake.resp))
-	mock := &usbfs.Mock{Handler: fake.handle}
+	mock := &usbdev.Mock{Handler: fake.handle}
 	c := New(asv5211.New(mock), 0x4a, 0x11)
 	c.Sleep = func(time.Duration) {}
 	if _, err := c.ProcessECM(testECM); err == nil {
@@ -502,7 +502,7 @@ func TestGetSystemKey(t *testing.T) {
 	fake.respOn = true
 	fake.regs[0x04] = 0x81
 	fake.regs[0x03] = byte(len(fake.resp))
-	mock := &usbfs.Mock{Handler: fake.handle}
+	mock := &usbdev.Mock{Handler: fake.handle}
 	c := New(asv5211.New(mock), 0x4a, 0x11)
 	c.Sleep = func(time.Duration) {}
 	info, err := c.GetSystemKey()
@@ -537,7 +537,7 @@ func TestGetSystemKeyRBlock(t *testing.T) {
 	fake.respOn = true
 	fake.regs[0x04] = 0x81
 	fake.regs[0x03] = byte(len(fake.resp))
-	mock := &usbfs.Mock{Handler: fake.handle}
+	mock := &usbdev.Mock{Handler: fake.handle}
 	c := New(asv5211.New(mock), 0x4a, 0x11)
 	c.Sleep = func(time.Duration) {}
 	if _, err := c.GetSystemKey(); err == nil {
@@ -559,7 +559,7 @@ func TestGetSystemKeyBadCode(t *testing.T) {
 	fake.respOn = true
 	fake.regs[0x04] = 0x81
 	fake.regs[0x03] = byte(len(fake.resp))
-	mock := &usbfs.Mock{Handler: fake.handle}
+	mock := &usbdev.Mock{Handler: fake.handle}
 	c := New(asv5211.New(mock), 0x4a, 0x11)
 	c.Sleep = func(time.Duration) {}
 	if _, err := c.GetSystemKey(); err == nil {
@@ -574,7 +574,7 @@ func TestGetSystemKeyShort(t *testing.T) {
 	fake.respOn = true
 	fake.regs[0x04] = 0x81
 	fake.regs[0x03] = byte(len(fake.resp))
-	mock := &usbfs.Mock{Handler: fake.handle}
+	mock := &usbdev.Mock{Handler: fake.handle}
 	c := New(asv5211.New(mock), 0x4a, 0x11)
 	c.Sleep = func(time.Duration) {}
 	if _, err := c.GetSystemKey(); err == nil {
@@ -590,7 +590,7 @@ func TestGetSystemKeyBadPCB(t *testing.T) {
 	fake.respOn = true
 	fake.regs[0x04] = 0x81
 	fake.regs[0x03] = byte(len(fake.resp))
-	mock := &usbfs.Mock{Handler: fake.handle}
+	mock := &usbdev.Mock{Handler: fake.handle}
 	c := New(asv5211.New(mock), 0x4a, 0x11)
 	c.Sleep = func(time.Duration) {}
 	if _, err := c.GetSystemKey(); err == nil {

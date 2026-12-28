@@ -22,7 +22,7 @@ import (
 	"time"
 
 	"rechz2w/internal/asv5211"
-	"rechz2w/internal/usbfs"
+	"github.com/musemugi1980/reccommon/usbfs"
 )
 
 // USB ID

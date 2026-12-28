@@ -6,10 +6,10 @@ import (
 	"time"
 
 	"rechz2w/internal/asv5211"
-	"rechz2w/internal/usbfs"
+	"github.com/musemugi1980/reccommon/usbdev"
 )
 
-func newTestBoard(mock *usbfs.Mock) *Board {
+func newTestBoard(mock *usbdev.Mock) *Board {
 	return &Board{bridge: asv5211.New(mock), tuner: 0, Log: io.Discard, Sleep: func(time.Duration) {}}
 }
 
@@ -27,7 +27,7 @@ func TestTunerAddresses(t *testing.T) {
 }
 
 func TestOpenSequence(t *testing.T) {
-	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+	mock := &usbdev.Mock{Handler: func(c usbdev.ControlCall) ([]byte, error) {
 		if c.Request == asv5211.ReqRegRead && (c.Value == 0x4a|0x09<<8 || c.Value == 0x4c|0x09<<8) {
 			// ASIE5606 の版 0x06（B 版）。両系統とも。
 			return []byte{1, 0x06}, nil
@@ -89,7 +89,7 @@ func TestOpenSequence(t *testing.T) {
 func TestOpenResetsBothCards(t *testing.T) {
 	// 選んだチューナーによらず、開くときに両系統のカードをリセットすること。
 	for _, tuner := range []Tuner{0, 1} {
-		mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+		mock := &usbdev.Mock{Handler: func(c usbdev.ControlCall) ([]byte, error) {
 			if c.Request == asv5211.ReqRegRead && (c.Value == 0x4a|0x09<<8 || c.Value == 0x4c|0x09<<8) {
 				return []byte{1, 0x06}, nil
 			}
@@ -141,7 +141,7 @@ func TestOpenResetsBothCards(t *testing.T) {
 }
 
 func TestOpenRejectsWrongRevision(t *testing.T) {
-	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+	mock := &usbdev.Mock{Handler: func(c usbdev.ControlCall) ([]byte, error) {
 		if c.Request == asv5211.ReqRegRead && c.Value == 0x4a|0x09<<8 {
 			return []byte{1, 0x05}, nil
 		}
@@ -158,7 +158,7 @@ func TestOpenRejectsWrongRevision(t *testing.T) {
 }
 
 func TestCloseSequence(t *testing.T) {
-	mock := &usbfs.Mock{Handler: func(c usbfs.ControlCall) ([]byte, error) {
+	mock := &usbdev.Mock{Handler: func(c usbdev.ControlCall) ([]byte, error) {
 		if c.Request == asv5211.ReqRegRead && (c.Value == 0x4a|0x09<<8 || c.Value == 0x4c|0x09<<8) {
 			return []byte{1, 0x06}, nil
 		}

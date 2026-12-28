@@ -30,7 +30,7 @@ import (
 	"rechz2w/internal/frontend"
 	"rechz2w/internal/seed"
 	"rechz2w/internal/stream"
-	"rechz2w/internal/usbfs"
+	"github.com/musemugi1980/reccommon/usbfs"
 )
 
 const usage = `rechz2w — GV-MVP/HZ2W の地上波の録画を試す開発用コマンド
