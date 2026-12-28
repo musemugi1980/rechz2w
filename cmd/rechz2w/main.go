@@ -24,13 +24,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/musemugi1980/reccommon/usbfs"
 	"rechz2w/internal/board"
 	"rechz2w/internal/card"
 	"rechz2w/internal/ecm"
 	"rechz2w/internal/frontend"
 	"rechz2w/internal/seed"
 	"rechz2w/internal/stream"
-	"github.com/musemugi1980/reccommon/usbfs"
 )
 
 const usage = `rechz2w — GV-MVP/HZ2W の地上波の録画を試す開発用コマンド
@@ -190,17 +190,28 @@ func openBoard(df *deviceFlags) (*board.Board, *board.CustomerInfo, error) {
 type freqFlags struct {
 	channel int
 	freqMHz float64
+	freqKHz int
 }
 
 func addFreqFlags(fs *flag.FlagSet, ff *freqFlags) {
 	fs.IntVar(&ff.channel, "channel", 0, "UHF の物理チャンネル（13〜62）")
 	fs.Float64Var(&ff.freqMHz, "freq-mhz", 0, "中心周波数（MHz）。--channel の代わりに指定する")
+	fs.IntVar(&ff.freqKHz, "freq-khz", 0, "中心周波数（kHz）。--channel の代わりに指定する")
 }
 
 // freqHz は、--channel または --freq-mhz から周波数（Hz）を返す。
 func (ff *freqFlags) freqHz() (uint32, error) {
-	if ff.channel != 0 && ff.freqMHz != 0 {
-		return 0, fmt.Errorf("--channel と --freq-mhz はどちらか一方だけ")
+	specified := 0
+	for _, v := range []bool{ff.channel != 0, ff.freqMHz != 0, ff.freqKHz != 0} {
+		if v {
+			specified++
+		}
+	}
+	if specified > 1 {
+		return 0, fmt.Errorf("--channel / --freq-mhz / --freq-khz はどれか一つだけ")
+	}
+	if ff.freqKHz != 0 {
+		return uint32(ff.freqKHz) * 1000, nil
 	}
 	if ff.channel != 0 {
 		return frontend.UHFChannelHz(ff.channel)
@@ -211,7 +222,7 @@ func (ff *freqFlags) freqHz() (uint32, error) {
 		}
 		return uint32(ff.freqMHz * 1e6), nil
 	}
-	return 0, fmt.Errorf("--channel または --freq-mhz を指定すること")
+	return 0, fmt.Errorf("--channel / --freq-mhz / --freq-khz のどれかを指定すること")
 }
 
 // parseHexFlag は 16 進文字列のフラグを nbytes バイトに変換する。
@@ -468,7 +479,7 @@ func runRecord(args []string) error {
 	addDeviceFlags(fs, &df)
 	var ff freqFlags
 	addFreqFlags(fs, &ff)
-	out := fs.String("out", "", "TS の書き出し先のファイル（必須）")
+	out := fs.String("out", "-", "TS の書き出し先のファイル（\" -\" は標準出力）")
 	seedName := fs.String("seed", "a", "シードの候補（a: coax シード、b: 全部 0、c: 観測シード、calc: 計算シード）")
 	input2Hex := fs.String("input2", defaultInput2Hex, "32B 入力の後半 16B（32 hex 文字）。--seed calc のときだけ使う。既定は 01..10")
 	tgt39Hex := fs.String("tgt39", defaultTgt39Hex, "target+0x3e39 の 8B（16 hex 文字）または auto（デバイスの GetCusInfo から読む）。--seed calc のときだけ使う。既定は 00000000000003ff")
@@ -568,17 +579,17 @@ func runRecord(args []string) error {
 		if err != nil {
 			return fmt.Errorf("カードの電源投入: %w", err)
 		}
-		fmt.Printf("ATR: % x\n", atr)
+		fmt.Fprintf(os.Stderr, "ATR: % x\n", atr)
 		resp, err := c.IFSRequest()
 		if err != nil {
 			return fmt.Errorf("IFS 要求: %w", err)
 		}
-		fmt.Printf("IFS 応答: % x\n", resp)
+		fmt.Fprintf(os.Stderr, "IFS 応答: % x\n", resp)
 		info, err := c.CardInfo()
 		if err != nil {
 			return fmt.Errorf("カード情報の問い合わせ: %w", err)
 		}
-		fmt.Printf("カード情報の応答: % x\n", info)
+		fmt.Fprintf(os.Stderr, "カード情報の応答: % x\n", info)
 		cardObj = c
 	}
 	starter := stream.NewStarter(b.Bridge(), b.Tuner().CardAddr())
@@ -649,11 +660,17 @@ func runRecord(args []string) error {
 		// 観測シード c は DES 鍵の導出が未確定のため、生のまま録画する。
 		fmt.Fprintln(os.Stderr, "シード c は DES 鍵が未確定のため、DES 復号なし（生のまま）で録画する。")
 	}
-	f, err := os.Create(*out)
-	if err != nil {
-		return err
+	var f *os.File
+	if *out == "-" {
+		f = os.Stdout
+	} else {
+		var err error
+		f, err = os.Create(*out)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
 	}
-	defer f.Close()
 	// ECM の抽出器。TS をファイルに書くと同時に、ECM の PID を見つけて
 	// 最新の ECM を持つ。CW 交換の元になる。
 	// Log を stderr につなぐ（つながないと、PAT→PMT→ECM の進み具合や
@@ -741,7 +758,7 @@ func runRecord(args []string) error {
 		fmt.Fprintf(os.Stderr, "最初の CW が来る前の %d パケットは書き出さなかった（スクランブルされたままになるため）。\n", outWriter.dropped)
 	}
 	stats := bulk.Stats()
-	fmt.Printf("受信：%d パケット、%d バイト → %s\n", packets, n, *out)
+	fmt.Fprintf(os.Stderr, "受信：%d パケット、%d バイト → %s\n", packets, n, *out)
 	if packets == 0 {
 		fmt.Fprintln(os.Stderr, stats)
 		fmt.Fprintln(os.Stderr, "パケットが 0 個だった。シード（--seed b/c）やレジスタ 0x05（--reg05 80/20）を変えて試すか、NOTES.md の未解決点を見ること。")
@@ -901,7 +918,7 @@ func runRecordCalc(b *board.Board, info *board.CustomerInfo, fe *frontend.Fronte
 		return err
 	}
 	stats := bulk.Stats()
-	fmt.Printf("受信：%d パケット、%d バイト → %s（候補 %s、DES なし）\n", packets, n, out, winner.Name)
+	fmt.Fprintf(os.Stderr, "受信：%d パケット、%d バイト → %s（候補 %s、DES なし）\n", packets, n, out, winner.Name)
 	if packets == 0 {
 		fmt.Fprintln(os.Stderr, stats)
 		fmt.Fprintln(os.Stderr, "本番の録画ではパケットが 0 個だった。NOTES.md の未解決点を見ること。")
